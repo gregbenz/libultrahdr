@@ -14,7 +14,11 @@
 #include <cstring>
 #include <limits>
 #include <memory>
+#include <new>
+#include <string>
+#include <string_view>
 #include <utility>
+#include <vector>
 
 #include "ultrahdr_api.h"
 #include "ultrahdr/ultrahdrcommon.h"
@@ -38,6 +42,52 @@
 #include "image_io/jpeg/jpeg_info_builder.h"
 #include "image_io/jpeg/jpeg_marker.h"
 #include "image_io/jpeg/jpeg_scanner.h"
+
+struct uhdr_xmp_blocks {
+  std::vector<std::string> owned;
+};
+
+namespace {
+
+uhdr_error_info_t makeXmpApiError(uhdr_codec_err_t code, const char* detail) {
+  uhdr_error_info_t status = g_no_error;
+  status.error_code = code;
+  status.has_detail = 1;
+  snprintf(status.detail, sizeof status.detail, "%s", detail);
+  return status;
+}
+
+template <typename Function>
+uhdr_error_info_t runXmpApi(uhdr_xmp_blocks_t** result, Function&& function,
+                            const char* failure_detail) {
+  if (result == nullptr) {
+    return makeXmpApiError(UHDR_CODEC_INVALID_PARAM, "received nullptr for XMP result pointer");
+  }
+  *result = nullptr;
+
+#if !defined(__cpp_exceptions) && !defined(__EXCEPTIONS) && !defined(_CPPUNWIND)
+  (void)failure_detail;
+#endif
+#if defined(__cpp_exceptions) || defined(__EXCEPTIONS) || defined(_CPPUNWIND)
+  try {
+#endif
+    uhdr_xmp_blocks_t blocks;
+    uhdr_error_info_t status = function(blocks);
+    if (status.error_code == UHDR_CODEC_OK && !blocks.owned.empty()) {
+      *result = new uhdr_xmp_blocks_t(std::move(blocks));
+    }
+    return status;
+
+#if defined(__cpp_exceptions) || defined(__EXCEPTIONS) || defined(_CPPUNWIND)
+  } catch (const std::bad_alloc&) {
+    return makeXmpApiError(UHDR_CODEC_MEM_ERROR, "unable to allocate XMP metadata buffers");
+  } catch (...) {
+    return makeXmpApiError(UHDR_CODEC_UNKNOWN_ERROR, failure_detail);
+  }
+#endif
+}
+
+}  // namespace
 
 using namespace photos_editing_formats::image_io;
 
@@ -1498,6 +1548,85 @@ uhdr_error_info_t uhdr_enc_set_xmp_data(uhdr_codec_private_t* enc, uhdr_mem_bloc
 
   return status;
 }
+
+uhdr_error_info_t uhdr_jpeg_xmp_assemble_app1(const uhdr_xmp_block_t* app1_payloads,
+                                              size_t app1_payload_count, size_t max_packet_size,
+                                              uhdr_xmp_blocks_t** result) {
+  return runXmpApi(
+      result,
+      [&](uhdr_xmp_blocks_t& blocks) -> uhdr_error_info_t {
+        std::string logical_packet;
+        std::string detail;
+        if (!ultrahdr::assembleXmpApp1Payloads(app1_payloads, app1_payload_count, max_packet_size,
+                                               &logical_packet, &detail)) {
+          return makeXmpApiError(UHDR_CODEC_INVALID_PARAM, detail.c_str());
+        }
+        if (logical_packet.empty()) return g_no_error;
+        blocks.owned.push_back(std::move(logical_packet));
+        return g_no_error;
+      },
+      "unexpected failure assembling XMP packets");
+}
+
+uhdr_error_info_t uhdr_jpeg_xmp_emit_app1(const uhdr_xmp_block_t* xmp_packet,
+                                          size_t max_packet_size, uint32_t flags,
+                                          uhdr_xmp_blocks_t** result) {
+  return runXmpApi(
+      result,
+      [&](uhdr_xmp_blocks_t& blocks) -> uhdr_error_info_t {
+        if (xmp_packet == nullptr || (xmp_packet->data == nullptr && xmp_packet->size != 0)) {
+          return makeXmpApiError(UHDR_CODEC_INVALID_PARAM, "invalid XMP packet block");
+        }
+        if ((flags & ~UHDR_XMP_EMIT_STRIP_GAIN_MAP) != 0) {
+          return makeXmpApiError(UHDR_CODEC_INVALID_PARAM, "unsupported XMP emission flags");
+        }
+
+        std::string_view xml = ultrahdr::stripXmpApp1HeaderView(
+            xmp_packet->data, xmp_packet->size, /*trim_trailing_nulls=*/true);
+        if (xml.size() > max_packet_size) {
+          return makeXmpApiError(UHDR_CODEC_INVALID_PARAM,
+                                 "XMP packet exceeds the configured size limit");
+        }
+        if (xml.empty()) return g_no_error;
+
+        std::string cleaned_xml;
+        if ((flags & UHDR_XMP_EMIT_STRIP_GAIN_MAP) != 0) {
+          if (!ultrahdr::stripGainMapFromXmp(xml, &cleaned_xml)) {
+            return makeXmpApiError(UHDR_CODEC_INVALID_PARAM,
+                                   "unable to parse or strip gain-map XMP properties");
+          }
+          xml = cleaned_xml;
+        }
+        if (xml.empty()) return g_no_error;
+
+        uhdr_error_info_t validation = ultrahdr::validateCompleteXmp(xml);
+        if (validation.error_code != UHDR_CODEC_OK) return validation;
+
+        std::string detail;
+        const auto collect_payload = [&blocks](std::string_view header, std::string_view body) {
+          blocks.owned.emplace_back();
+          std::string& payload = blocks.owned.back();
+          payload.reserve(header.size() + body.size());
+          payload.append(header.data(), header.size());
+          payload.append(body.data(), body.size());
+          return true;
+        };
+        if (!ultrahdr::emitXmpApp1Payloads(xml, {}, {}, max_packet_size, collect_payload,
+                                           &detail)) {
+          return makeXmpApiError(UHDR_CODEC_INVALID_PARAM, detail.c_str());
+        }
+        return g_no_error;
+      },
+      "unexpected failure emitting XMP APP1 data");
+}
+
+uhdr_xmp_block_t uhdr_xmp_blocks_get_at(const uhdr_xmp_blocks_t* blocks, size_t index) {
+  if (blocks == nullptr || index >= blocks->owned.size()) return {nullptr, 0};
+  const std::string& block = blocks->owned[index];
+  return {block.data(), block.size()};
+}
+
+void uhdr_xmp_blocks_destroy(uhdr_xmp_blocks_t* blocks) { delete blocks; }
 
 uhdr_error_info_t uhdr_enc_set_output_format(uhdr_codec_private_t* enc, uhdr_codec_t media_type) {
   uhdr_error_info_t status = g_no_error;

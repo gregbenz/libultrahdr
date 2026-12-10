@@ -18,6 +18,7 @@
 #define ULTRAHDR_API_H
 
 #include <stddef.h>
+#include <stdint.h>
 
 #if defined(_WIN32) || defined(__CYGWIN__)
 #if defined(UHDR_BUILDING_SHARED_LIBRARY)
@@ -97,6 +98,9 @@
 #define STR(s) #s
 #define UHDR_LIB_VERSION_STR \
   XSTR(UHDR_LIB_VER_MAJOR) "." XSTR(UHDR_LIB_VER_MINOR) "." XSTR(UHDR_LIB_VER_PATCH)
+
+/* Indicates that the public JPEG XMP APP1 assembly and emission helpers are available. */
+#define UHDR_HAS_JPEG_XMP_APP1_API 1
 
 // ===============================================================================================
 // Enum Definitions
@@ -261,6 +265,18 @@ typedef struct uhdr_mem_block {
   size_t data_sz;   /**< size of the data buffer */
   size_t capacity;  /**< maximum size of the data buffer */
 } uhdr_mem_block_t; /**< alias for struct uhdr_mem_block */
+
+/**\brief Borrowed view of an XMP packet or JPEG APP1 payload. */
+typedef struct uhdr_xmp_block {
+  const void* data; /**< Borrowed bytes; ownership remains with the caller or result object. */
+  size_t size;      /**< Number of bytes in data. */
+} uhdr_xmp_block_t;
+
+/**\brief Opaque owner of XMP packets or precomputed JPEG APP1 payloads. */
+typedef struct uhdr_xmp_blocks uhdr_xmp_blocks_t;
+
+/** Remove Ultra HDR gain-map properties before emitting the supplied XMP packet. */
+#define UHDR_XMP_EMIT_STRIP_GAIN_MAP 1u
 
 /**\brief Gain map metadata. */
 typedef struct uhdr_gainmap_metadata {
@@ -974,5 +990,50 @@ UHDR_EXTERN uhdr_error_info_t uhdr_add_effect_resize(uhdr_codec_private_t* codec
  */
 UHDR_EXTERN uhdr_error_info_t uhdr_strip_gain_map(uhdr_compressed_image_t* in_stream,
                                                   uhdr_mem_block_t* out_stream);
+
+/*!\brief Assemble the current JPEG frame's standard and Extended XMP APP1 payloads.
+ *
+ * Each input block is the payload after the JPEG APP1 marker and segment length. The blocks may
+ * be in any order and may include unrelated APP1 payloads, which are ignored. A complete XMP
+ * profile is returned as one owned block containing bare XML, with the standard/Extended link
+ * resolved and both packets merged. Exactly two distinct standard packets are also accepted when
+ * one contains only gain-map structure and the other contains descriptive metadata; ambiguous or
+ * unsupported pairs are rejected. No gain-map cleanup is performed. On success, zero returned
+ * blocks means that this frame has no XMP. An incomplete link, invalid digest, malformed packet,
+ * ambiguous pair, or size-limit violation returns an error and no result object; a partial profile
+ * is never returned as complete.
+ *
+ * max_packet_size limits each source XML packet (standard and Extended XMP) and the assembled
+ * logical XML packet. A standard link packet over the limit is rejected even if merging it would
+ * produce a smaller result. The limit must be non-zero when an XMP packet is present. The caller
+ * retains ownership of all input bytes.
+ */
+UHDR_EXTERN uhdr_error_info_t uhdr_jpeg_xmp_assemble_app1(const uhdr_xmp_block_t* app1_payloads,
+                                                          size_t app1_payload_count,
+                                                          size_t max_packet_size,
+                                                          uhdr_xmp_blocks_t** result);
+
+/*!\brief Prepare a raw XMP packet as standard or linked Extended XMP APP1 payloads.
+ *
+ * The input is bare XML or an APP1 XMP payload. All returned blocks contain payload bytes only,
+ * without JPEG marker or length bytes, and remain owned by result until it is destroyed. Large
+ * packets are split into GUID-linked Extended XMP segments. A packet that already contains a
+ * HasExtendedXMP link must first be assembled with uhdr_jpeg_xmp_assemble_app1(). Gain-map
+ * properties are preserved by default; UHDR_XMP_EMIT_STRIP_GAIN_MAP opts into their removal.
+ *
+ * max_packet_size limits the logical XML packet before and after optional cleanup.
+ */
+UHDR_EXTERN uhdr_error_info_t uhdr_jpeg_xmp_emit_app1(const uhdr_xmp_block_t* xmp_packet,
+                                                      size_t max_packet_size, uint32_t flags,
+                                                      uhdr_xmp_blocks_t** result);
+
+/*!\brief Get one borrowed view of a result block. The view remains valid until destruction.
+ * Returns {NULL, 0} if blocks is NULL or index is past the end. Iterate from index zero until
+ * data is NULL to visit every block.
+ */
+UHDR_EXTERN uhdr_xmp_block_t uhdr_xmp_blocks_get_at(const uhdr_xmp_blocks_t* blocks, size_t index);
+
+/*!\brief Destroy an XMP block result returned by an assembly or emission helper. */
+UHDR_EXTERN void uhdr_xmp_blocks_destroy(uhdr_xmp_blocks_t* blocks);
 
 #endif  // ULTRAHDR_API_H

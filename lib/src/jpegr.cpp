@@ -62,8 +62,8 @@ static const bool kWriteIso21496_1Metadata = true;
 static const bool kWriteIso21496_1Metadata = false;
 #endif
 
-static const string kXmpNameSpace = "http://ns.adobe.com/xap/1.0/";
-static const string kExtendedXmpNameSpace = "http://ns.adobe.com/xmp/extension/";
+static constexpr string_view kXmpNameSpace = kAdobeXmpApp1Namespace;
+static constexpr string_view kExtendedXmpNameSpace = kAdobeExtendedXmpApp1Namespace;
 static const string kIsoNameSpace = "urn:iso:std:iso:ts:21496:-1";
 
 static_assert(kWriteXmpMetadata || kWriteIso21496_1Metadata,
@@ -1154,7 +1154,7 @@ uhdr_error_info_t JpegR::appendGainMap(uhdr_compressed_image_t* sdr_intent_compr
     return status;
   }
 
-  const size_t xmpNameSpaceLength = kXmpNameSpace.size() + 1;  // need to count the null terminator
+  const size_t xmpNameSpaceLength = kAdobeXmpApp1NamespaceSize;
   const size_t isoNameSpaceLength = kIsoNameSpace.size() + 1;  // need to count the null terminator
 
   /////////////////////////////////////////////////////////////////////////////////////////////////
@@ -1264,6 +1264,13 @@ uhdr_error_info_t JpegR::appendGainMap(uhdr_compressed_image_t* sdr_intent_compr
     pXmp = &xmp_from_jpg;
   }
 
+  if (pXmp != nullptr && pXmp->data != nullptr && pXmp->data_sz > 0) {
+    const std::string_view xmp =
+        stripXmpApp1HeaderView(pXmp->data, pXmp->data_sz, /*trim_trailing_nulls=*/true);
+    uhdr_error_info_t validation = validateCompleteXmp(xmp);
+    if (validation.error_code != UHDR_CODEC_OK) return validation;
+  }
+
   size_t pos = 0;
   // Begin primary image
   // Write SOI
@@ -1351,68 +1358,42 @@ uhdr_error_info_t JpegR::appendGainMap(uhdr_compressed_image_t* sdr_intent_compr
   }
 
   if (!xmp_primary_str.empty()) {
-    if (!spill_user_xmp_to_extended && xmp_primary_str.size() <= kMaxStandardXmpPayload) {
-      // Write single standard XMP segment
-      const size_t length = 2 + xmpNameSpaceLength + xmp_primary_str.size();
-      const uint8_t lengthH = ((length >> 8) & 0xff);
-      const uint8_t lengthL = (length & 0xff);
-      UHDR_ERR_CHECK(Write(dest, &photos_editing_formats::image_io::JpegMarker::kStart, 1, pos));
-      UHDR_ERR_CHECK(Write(dest, &photos_editing_formats::image_io::JpegMarker::kAPP1, 1, pos));
-      UHDR_ERR_CHECK(Write(dest, &lengthH, 1, pos));
-      UHDR_ERR_CHECK(Write(dest, &lengthL, 1, pos));
-      UHDR_ERR_CHECK(Write(dest, (void*)kXmpNameSpace.c_str(), xmpNameSpaceLength, pos));
-      UHDR_ERR_CHECK(Write(dest, (void*)xmp_primary_str.c_str(), xmp_primary_str.size(), pos));
-    } else {
-      // Extended XMP (Adobe XMP Specification Part 3)
-      const std::string guid =
-          computeMd5Guid(reinterpret_cast<const uint8_t*>(xmp_primary_str.data()),
-                         xmp_primary_str.size());
-
-      // 1. Write Standard XMP segment with xmpNote:HasExtendedXMP referencing the GUID
-      std::string standard_xmp;
-      if (kWriteXmpMetadata) {
-        standard_xmp =
-            generateXmpForPrimaryImage(secondary_image_size, *metadata, nullptr, guid);
-      } else {
-        standard_xmp = generateStandardXmpWithExtendedGuid(guid);
-      }
-
-      const size_t std_length = 2 + xmpNameSpaceLength + standard_xmp.size();
-      const uint8_t std_lengthH = ((std_length >> 8) & 0xff);
-      const uint8_t std_lengthL = (std_length & 0xff);
-      UHDR_ERR_CHECK(Write(dest, &photos_editing_formats::image_io::JpegMarker::kStart, 1, pos));
-      UHDR_ERR_CHECK(Write(dest, &photos_editing_formats::image_io::JpegMarker::kAPP1, 1, pos));
-      UHDR_ERR_CHECK(Write(dest, &std_lengthH, 1, pos));
-      UHDR_ERR_CHECK(Write(dest, &std_lengthL, 1, pos));
-      UHDR_ERR_CHECK(Write(dest, (void*)kXmpNameSpace.c_str(), xmpNameSpaceLength, pos));
-      UHDR_ERR_CHECK(Write(dest, (void*)standard_xmp.c_str(), standard_xmp.size(), pos));
-
-      // 2. Write Extended XMP segments
-      const size_t extNamespaceLength = kExtendedXmpNameSpace.size() + 1;  // 35 bytes
-      const uint32_t totalLen = static_cast<uint32_t>(xmp_primary_str.size());
-      const uint32_t totalLenBE = EndianSwap32(totalLen);
-      size_t ext_offset = 0;
-      while (ext_offset < xmp_primary_str.size()) {
-        const size_t chunk_size =
-            (std::min)(xmp_primary_str.size() - ext_offset, kExtendedXmpMaxChunkSize);
-        const size_t seg_length = 2 + extNamespaceLength + 32 + 4 + 4 + chunk_size;
-        const uint8_t seg_lengthH = ((seg_length >> 8) & 0xff);
-        const uint8_t seg_lengthL = (seg_length & 0xff);
-        const uint32_t offsetBE = EndianSwap32(static_cast<uint32_t>(ext_offset));
-
-        UHDR_ERR_CHECK(Write(dest, &photos_editing_formats::image_io::JpegMarker::kStart, 1, pos));
-        UHDR_ERR_CHECK(Write(dest, &photos_editing_formats::image_io::JpegMarker::kAPP1, 1, pos));
-        UHDR_ERR_CHECK(Write(dest, &seg_lengthH, 1, pos));
-        UHDR_ERR_CHECK(Write(dest, &seg_lengthL, 1, pos));
-        UHDR_ERR_CHECK(Write(dest, (void*)kExtendedXmpNameSpace.c_str(), extNamespaceLength, pos));
-        UHDR_ERR_CHECK(Write(dest, (void*)guid.c_str(), 32, pos));
-        UHDR_ERR_CHECK(Write(dest, &totalLenBE, 4, pos));
-        UHDR_ERR_CHECK(Write(dest, &offsetBE, 4, pos));
-        UHDR_ERR_CHECK(
-            Write(dest, (void*)(xmp_primary_str.data() + ext_offset), chunk_size, pos));
-
-        ext_offset += chunk_size;
-      }
+    string extended_guid;
+    string standard_xmp;
+    if (spill_user_xmp_to_extended || xmp_primary_str.size() > kMaxStandardXmpPayload) {
+      extended_guid = computeMd5Guid(reinterpret_cast<const uint8_t*>(xmp_primary_str.data()),
+                                     xmp_primary_str.size());
+      standard_xmp = kWriteXmpMetadata
+                         ? generateXmpForPrimaryImage(secondary_image_size, *metadata, nullptr,
+                                                     extended_guid)
+                         : generateStandardXmpWithExtendedGuid(extended_guid);
+    }
+    uhdr_error_info_t write_status = g_no_error;
+    const auto write_xmp_payload = [&](std::string_view header, std::string_view body) {
+      const size_t length = header.size() + body.size() + 2;
+      const uint8_t length_bytes[] = {static_cast<uint8_t>((length >> 8) & 0xff),
+                                      static_cast<uint8_t>(length & 0xff)};
+      write_status = Write(dest, &photos_editing_formats::image_io::JpegMarker::kStart, 1, pos);
+      if (write_status.error_code != UHDR_CODEC_OK) return false;
+      write_status = Write(dest, &photos_editing_formats::image_io::JpegMarker::kAPP1, 1, pos);
+      if (write_status.error_code != UHDR_CODEC_OK) return false;
+      write_status = Write(dest, length_bytes, sizeof(length_bytes), pos);
+      if (write_status.error_code != UHDR_CODEC_OK) return false;
+      write_status = Write(dest, header.data(), header.size(), pos);
+      if (write_status.error_code != UHDR_CODEC_OK) return false;
+      write_status = Write(dest, body.data(), body.size(), pos);
+      return write_status.error_code == UHDR_CODEC_OK;
+    };
+    string emit_error;
+    if (!emitXmpApp1Payloads(xmp_primary_str, standard_xmp, extended_guid,
+                             (std::numeric_limits<uint32_t>::max)(), write_xmp_payload,
+                             &emit_error)) {
+      if (write_status.error_code != UHDR_CODEC_OK) return write_status;
+      uhdr_error_info_t status = g_no_error;
+      status.error_code = UHDR_CODEC_INVALID_PARAM;
+      status.has_detail = 1;
+      snprintf(status.detail, sizeof status.detail, "%s", emit_error.c_str());
+      return status;
     }
   }
 
@@ -1549,7 +1530,7 @@ uhdr_error_info_t JpegR::appendGainMap(uhdr_compressed_image_t* sdr_intent_compr
     UHDR_ERR_CHECK(Write(dest, &photos_editing_formats::image_io::JpegMarker::kAPP1, 1, pos));
     UHDR_ERR_CHECK(Write(dest, &lengthH, 1, pos));
     UHDR_ERR_CHECK(Write(dest, &lengthL, 1, pos));
-    UHDR_ERR_CHECK(Write(dest, (void*)kXmpNameSpace.c_str(), xmpNameSpaceLength, pos));
+    UHDR_ERR_CHECK(Write(dest, (void*)kXmpNameSpace.data(), xmpNameSpaceLength, pos));
     UHDR_ERR_CHECK(Write(dest, (void*)xmp_secondary.c_str(), xmp_secondary.size(), pos));
   }
 
@@ -1653,9 +1634,9 @@ uhdr_error_info_t JpegR::decodeJPEGR(uhdr_compressed_image_t* uhdr_compressed_im
       extractPrimaryImageAndGainMap(uhdr_compressed_img, &primary_jpeg_image, &gainmap_jpeg_image))
 
   JpegDecoderHelper jpeg_dec_obj_sdr;
-  UHDR_ERR_CHECK(jpeg_dec_obj_sdr.decompressImage(
-      primary_jpeg_image.data, primary_jpeg_image.data_sz,
-      (output_ct == UHDR_CT_SRGB) ? DECODE_TO_RGB_CS : DECODE_TO_YCBCR_CS));
+    UHDR_ERR_CHECK(jpeg_dec_obj_sdr.decompressImage(
+        primary_jpeg_image.data, primary_jpeg_image.data_sz,
+        (output_ct == UHDR_CT_SRGB) ? DECODE_TO_RGB_CS : DECODE_TO_YCBCR_CS));
 
   JpegDecoderHelper jpeg_dec_obj_gm;
   uhdr_raw_image_t gainmap;
@@ -3225,51 +3206,25 @@ struct XmpSegmentSpan {
   size_t payload_size;
 };
 
-struct ExtendedXmpChunk {
-  size_t segment_index;
-  uint32_t offset;
-  size_t data_begin;
-  size_t data_size;
-};
-
 struct StripXmpEdit {
   size_t begin;
   size_t end;
   vector<uint8_t> replacement;
 };
 
-uint32_t ReadBigEndian32(const uint8_t* bytes) {
-  return (static_cast<uint32_t>(bytes[0]) << 24) | (static_cast<uint32_t>(bytes[1]) << 16) |
-         (static_cast<uint32_t>(bytes[2]) << 8) | static_cast<uint32_t>(bytes[3]);
-}
-
-void AppendBigEndian32(uint32_t value, string* bytes) {
-  const char encoded[4] = {
-      static_cast<char>((value >> 24) & 0xff),
-      static_cast<char>((value >> 16) & 0xff),
-      static_cast<char>((value >> 8) & 0xff),
-      static_cast<char>(value & 0xff),
-  };
-  bytes->append(encoded, sizeof(encoded));
-}
-
-bool AppendApp1Segment(const string& signature, const string& body, vector<uint8_t>* output) {
-  const size_t payload_size = signature.size() + 1 + body.size();
+bool AppendApp1PayloadParts(std::string_view first, std::string_view second,
+                            vector<uint8_t>* output) {
+  const size_t payload_size = first.size() + second.size();
   if (payload_size + 2 > kJpegSegmentMaxLength) return false;
   const size_t length = payload_size + 2;
-  const uint8_t header[4] = {
-      JpegMarker::kStart,
-      JpegMarker::kAPP1,
-      static_cast<uint8_t>((length >> 8) & 0xff),
-      static_cast<uint8_t>(length & 0xff),
-  };
+  const uint8_t header[4] = {JpegMarker::kStart, JpegMarker::kAPP1,
+                             static_cast<uint8_t>((length >> 8) & 0xff),
+                             static_cast<uint8_t>(length & 0xff)};
   output->insert(output->end(), header, header + sizeof(header));
-  output->insert(output->end(),
-                 reinterpret_cast<const uint8_t*>(signature.c_str()),
-                 reinterpret_cast<const uint8_t*>(signature.c_str()) + signature.size() + 1);
-  output->insert(output->end(),
-                 reinterpret_cast<const uint8_t*>(body.data()),
-                 reinterpret_cast<const uint8_t*>(body.data()) + body.size());
+  output->insert(output->end(), reinterpret_cast<const uint8_t*>(first.data()),
+                 reinterpret_cast<const uint8_t*>(first.data()) + first.size());
+  output->insert(output->end(), reinterpret_cast<const uint8_t*>(second.data()),
+                 reinterpret_cast<const uint8_t*>(second.data()) + second.size());
   return true;
 }
 
@@ -3291,69 +3246,15 @@ bool RewriteLinkedExtendedXmp(vector<uint8_t>* output, const vector<XmpSegmentSp
   }
   if (linked_guid.empty()) return true;
 
-  const size_t extension_signature_size = kExtendedXmpNameSpace.size() + 1;
-  vector<ExtendedXmpChunk> chunks;
-  uint32_t total_size = 0;
-  size_t covered_size = 0;
-  for (size_t index = 0; index < extended_xmp.size(); ++index) {
-    const XmpSegmentSpan& segment = extended_xmp[index];
-    if (segment.payload_size < extension_signature_size ||
-        memcmp(input + segment.payload_begin, kExtendedXmpNameSpace.c_str(),
-               extension_signature_size) != 0 ||
-        segment.payload_size < extension_signature_size + 32) {
-      continue;
-    }
-    const uint8_t* payload = input + segment.payload_begin;
-    if (memcmp(payload + extension_signature_size, linked_guid.data(), linked_guid.size()) != 0) {
-      continue;
-    }
-    if (segment.payload_size < extension_signature_size + 40) {
-      *error = "linked Extended XMP chunk has a truncated header";
-      return false;
-    }
-    const uint32_t chunk_total = ReadBigEndian32(payload + extension_signature_size + 32);
-    const uint32_t chunk_offset = ReadBigEndian32(payload + extension_signature_size + 36);
-    const size_t data_offset = segment.payload_begin + extension_signature_size + 40;
-    const size_t data_size = segment.payload_size - extension_signature_size - 40;
-    if (chunk_total == 0 || chunk_total > input_size || chunk_offset > chunk_total ||
-        data_size == 0 || data_size > chunk_total - chunk_offset ||
-        data_size > input_size - covered_size ||
-        (total_size != 0 && total_size != chunk_total)) {
-      *error = "linked Extended XMP chunk has invalid bounds or length";
-      return false;
-    }
-    total_size = chunk_total;
-    covered_size += data_size;
-    chunks.push_back({index, chunk_offset, data_offset, data_size});
+  vector<uhdr_xmp_block_t> extension_payloads;
+  extension_payloads.reserve(extended_xmp.size());
+  for (const XmpSegmentSpan& segment : extended_xmp) {
+    extension_payloads.push_back({input + segment.payload_begin, segment.payload_size});
   }
-  if (chunks.empty()) {
-    *error = "standard XMP links to missing Extended XMP chunks";
-    return false;
-  }
-  sort(chunks.begin(), chunks.end(), [](const ExtendedXmpChunk& left,
-                                        const ExtendedXmpChunk& right) {
-    return left.offset < right.offset;
-  });
-  size_t next_offset = 0;
-  for (const ExtendedXmpChunk& chunk : chunks) {
-    if (chunk.offset != next_offset) {
-      *error = "linked Extended XMP chunks contain a gap or overlap";
-      return false;
-    }
-    next_offset += chunk.data_size;
-  }
-  if (next_offset != total_size || covered_size != total_size) {
-    *error = "linked Extended XMP chunks do not cover the declared packet";
-    return false;
-  }
-
+  vector<ExtendedXmpChunkInfo> validated_chunks;
   string packet;
-  packet.reserve(total_size);
-  for (const ExtendedXmpChunk& chunk : chunks) {
-    packet.append(reinterpret_cast<const char*>(input + chunk.data_begin), chunk.data_size);
-  }
-  if (computeMd5Guid(reinterpret_cast<const uint8_t*>(packet.data()), packet.size()) != linked_guid) {
-    *error = "linked Extended XMP packet MD5 does not match its GUID";
+  if (!assembleExtendedXmpPacket(linked_guid, extension_payloads.data(), extension_payloads.size(),
+                                 input_size, &packet, &validated_chunks, error)) {
     return false;
   }
   string stripped_packet;
@@ -3387,7 +3288,7 @@ bool RewriteLinkedExtendedXmp(vector<uint8_t>* output, const vector<XmpSegmentSp
       return false;
     }
     vector<uint8_t> replacement;
-    if (!AppendApp1Segment(kXmpNameSpace, rewritten_xml, &replacement)) {
+    if (!AppendApp1PayloadParts(kAdobeXmpApp1Header, rewritten_xml, &replacement)) {
       *error = "rewritten standard XMP exceeds APP1 segment capacity";
       return false;
     }
@@ -3395,7 +3296,7 @@ bool RewriteLinkedExtendedXmp(vector<uint8_t>* output, const vector<XmpSegmentSp
   }
 
   size_t first_linked_segment = extended_xmp.size();
-  for (const ExtendedXmpChunk& chunk : chunks) {
+  for (const ExtendedXmpChunkInfo& chunk : validated_chunks) {
     if (first_linked_segment == extended_xmp.size() ||
         extended_xmp[chunk.segment_index].begin < extended_xmp[first_linked_segment].begin) {
       first_linked_segment = chunk.segment_index;
@@ -3403,19 +3304,18 @@ bool RewriteLinkedExtendedXmp(vector<uint8_t>* output, const vector<XmpSegmentSp
   }
   vector<uint8_t> replacement_chunks;
   if (!stripped_packet.empty()) {
-    for (size_t offset = 0; offset < stripped_packet.size(); offset += kExtendedXmpMaxChunkSize) {
-      const size_t count = (std::min)(kExtendedXmpMaxChunkSize, stripped_packet.size() - offset);
-      string body = new_guid;
-      AppendBigEndian32(static_cast<uint32_t>(stripped_packet.size()), &body);
-      AppendBigEndian32(static_cast<uint32_t>(offset), &body);
-      body.append(stripped_packet, offset, count);
-      if (!AppendApp1Segment(kExtendedXmpNameSpace, body, &replacement_chunks)) {
-        *error = "rewritten Extended XMP chunk exceeds APP1 segment capacity";
-        return false;
-      }
+    string emit_error;
+    if (!forEachExtendedXmpChunk(
+            stripped_packet, new_guid, (std::numeric_limits<uint32_t>::max)(),
+            [&replacement_chunks](std::string_view header, std::string_view chunk) {
+              return AppendApp1PayloadParts(header, chunk, &replacement_chunks);
+            },
+            &emit_error)) {
+      *error = "unable to emit rewritten Extended XMP chunks: " + emit_error;
+      return false;
     }
   }
-  for (const ExtendedXmpChunk& chunk : chunks) {
+  for (const ExtendedXmpChunkInfo& chunk : validated_chunks) {
     const XmpSegmentSpan& segment = extended_xmp[chunk.segment_index];
     vector<uint8_t> replacement;
     if (chunk.segment_index == first_linked_segment) replacement = replacement_chunks;
@@ -3494,8 +3394,8 @@ uhdr_error_info_t JpegR::stripGainMap(uhdr_compressed_image_t* in_stream,
   out_buf.reserve(size);
   out_buf.insert(out_buf.end(), data, data + 2);
 
-  const size_t xmp_ns_len = kXmpNameSpace.size() + 1;
-  const size_t extended_xmp_ns_len = kExtendedXmpNameSpace.size() + 1;
+  const size_t xmp_ns_len = kAdobeXmpApp1NamespaceSize;
+  const size_t extended_xmp_ns_len = kAdobeExtendedXmpApp1NamespaceSize;
   const size_t iso_ns_len = kIsoNameSpace.size() + 1;
   const size_t mpf_sig_len = sizeof(kMpfSig);
   vector<XmpSegmentSpan> standard_xmp;
@@ -3580,8 +3480,7 @@ uhdr_error_info_t JpegR::stripGainMap(uhdr_compressed_image_t* in_stream,
     const size_t next_pos = pos + seg_len;
 
     if (marker == JpegMarker::kAPP2) {
-      const bool is_mpf =
-          payload_len >= mpf_sig_len && memcmp(payload, kMpfSig, mpf_sig_len) == 0;
+      const bool is_mpf = payload_len >= mpf_sig_len && memcmp(payload, kMpfSig, mpf_sig_len) == 0;
       const bool is_iso =
           payload_len >= iso_ns_len && memcmp(payload, kIsoNameSpace.c_str(), iso_ns_len) == 0;
       if (!is_mpf && !is_iso) {
@@ -3593,7 +3492,7 @@ uhdr_error_info_t JpegR::stripGainMap(uhdr_compressed_image_t* in_stream,
 
     if (marker == JpegMarker::kAPP1) {
       const bool is_standard_xmp =
-          payload_len >= xmp_ns_len && memcmp(payload, kXmpNameSpace.c_str(), xmp_ns_len) == 0;
+          payload_len >= xmp_ns_len && memcmp(payload, kXmpNameSpace.data(), xmp_ns_len) == 0;
       if (is_standard_xmp) {
         const std::string_view xmp_xml(reinterpret_cast<const char*>(payload + xmp_ns_len),
                                        payload_len - xmp_ns_len);
@@ -3608,7 +3507,7 @@ uhdr_error_info_t JpegR::stripGainMap(uhdr_compressed_image_t* in_stream,
         }
         if (!stripped_xmp.empty()) {
           const size_t output_begin = out_buf.size();
-          if (!AppendApp1Segment(kXmpNameSpace, stripped_xmp, &out_buf)) {
+          if (!AppendApp1PayloadParts(kAdobeXmpApp1Header, stripped_xmp, &out_buf)) {
             uhdr_error_info_t status;
             status.error_code = UHDR_CODEC_INVALID_PARAM;
             status.has_detail = 1;
@@ -3619,7 +3518,7 @@ uhdr_error_info_t JpegR::stripGainMap(uhdr_compressed_image_t* in_stream,
           standard_xmp.push_back({output_begin, out_buf.size(), std::move(stripped_xmp), 0, 0});
         }
       } else if (payload_len >= extended_xmp_ns_len &&
-                 memcmp(payload, kExtendedXmpNameSpace.c_str(), extended_xmp_ns_len) == 0) {
+                 memcmp(payload, kExtendedXmpNameSpace.data(), extended_xmp_ns_len) == 0) {
         const size_t output_begin = out_buf.size();
         out_buf.insert(out_buf.end(), data + marker_start, data + next_pos);
         extended_xmp.push_back({output_begin, out_buf.size(), string(),

@@ -12,8 +12,10 @@
 #define ULTRAHDR_JPEGRUTILS_H
 
 #include <limits>
+#include <functional>
 #include <string>
 #include <string_view>
+#include <vector>
 
 #include "ultrahdr/jpegr.h"
 
@@ -34,6 +36,18 @@
 // and in gainmapmetadata.h/.cpp
 // This file is kept in order to keep the backward compatibility.
 namespace ultrahdr {
+
+inline constexpr std::string_view kAdobeXmpApp1Namespace = "http://ns.adobe.com/xap/1.0/";
+inline constexpr std::string_view kAdobeExtendedXmpApp1Namespace =
+    "http://ns.adobe.com/xmp/extension/";
+inline constexpr char kAdobeXmpApp1HeaderBytes[] = "http://ns.adobe.com/xap/1.0/\0";
+inline constexpr std::string_view kAdobeXmpApp1Header{kAdobeXmpApp1HeaderBytes,
+                                                      sizeof(kAdobeXmpApp1HeaderBytes) - 1};
+inline constexpr size_t kAdobeXmpApp1NamespaceSize = kAdobeXmpApp1Namespace.size() + 1;
+inline constexpr size_t kAdobeExtendedXmpApp1NamespaceSize =
+    kAdobeExtendedXmpApp1Namespace.size() + 1;
+inline constexpr size_t kExtendedXmpChunkHeaderSize =
+    kAdobeExtendedXmpApp1NamespaceSize + 32 + 8;
 
 static constexpr uint32_t EndianSwap32(uint32_t value) {
   return ((value & 0xFF) << 24) | ((value & 0xFF00) << 8) | ((value & 0xFF0000) >> 8) |
@@ -183,21 +197,56 @@ bool stripGainMapFromXmp(std::string_view xmp_data, std::string* stripped_xmp);
 
 /* Reads or updates xmpNote:HasExtendedXMP on primary RDF descriptions. An empty replacement
  * removes the link; unrelated RDF subjects and packet content are preserved. */
-bool getExtendedXmpGuidFromXmp(const std::string& xmp_data, std::string* guid);
-bool replaceExtendedXmpGuidInXmp(const std::string& xmp_data, const std::string& new_guid,
+bool getExtendedXmpGuidFromXmp(std::string_view xmp_data, std::string* guid);
+bool replaceExtendedXmpGuidInXmp(std::string_view xmp_data, std::string_view new_guid,
                                  std::string* rewritten_xmp);
 
-// A linked descriptive packet must contain only RDF descriptions that the merger can move.
-bool resolveLinkedPrimaryXmp(const std::string& standard, const std::string& extension,
-                             std::string* resolved);
-// Combine one structural and one descriptive primary packet, preserving both on read.
-bool mergePrimaryXmpPair(const std::string& first, const std::string& second, std::string* output);
+/* Rejects malformed packets and links that have not yet been resolved. */
+uhdr_error_info_t validateCompleteXmp(std::string_view xml);
 
 /* Merges user RDF descriptions from a standard XMP packet (removing xmpNote:HasExtendedXMP and
  * encoder-generated gain-map properties) into a linked Extended XMP packet so user properties
  * split across Standard and Extended XMP packets are both preserved. */
-bool mergeStandardAndExtendedXmp(const std::string& standard_xmp, const std::string& extended_xmp,
-                                 std::string* merged_xmp);
+bool mergeStandardAndExtendedXmp(std::string_view standard_xmp, std::string_view extended_xmp,
+                                 std::string* merged_xmp, bool strip_gain_map = true,
+                                 size_t max_size = (std::numeric_limits<size_t>::max)());
+
+struct ExtendedXmpChunkInfo {
+  size_t segment_index;
+  uint32_t offset;
+  size_t data_offset;
+  size_t data_size;
+};
+
+/* Validates and assembles the chunks linked from one standard XMP packet. */
+bool assembleExtendedXmpPacket(const std::string& linked_guid,
+                               const uhdr_xmp_block_t* app1_payloads, size_t app1_payload_count,
+                               size_t max_packet_size, std::string* packet,
+                               std::vector<ExtendedXmpChunkInfo>* chunks, std::string* error);
+
+// Combine complementary primary packets, resolving a linked description before moving RDF.
+bool assemblePrimaryXmpPair(std::string_view first, std::string_view second,
+                            const uhdr_xmp_block_t* app1_payloads, size_t app1_payload_count,
+                            bool saw_extended, size_t max_packet_size, std::string* packet,
+                            std::string* error);
+
+/* Resolves standard and Extended XMP blocks without gain-map cleanup. Exactly two distinct
+ * standard packets are accepted only when one contains gain-map structure and the other is
+ * descriptive; other distinct multi-packet frames are rejected. */
+bool assembleXmpApp1Payloads(const uhdr_xmp_block_t* app1_payloads, size_t app1_payload_count,
+                             size_t max_packet_size, std::string* packet, std::string* error);
+
+/* Emits validated XMP chunk headers and borrowed data spans without assembling APP1 payloads. */
+bool forEachExtendedXmpChunk(
+    std::string_view xml, std::string_view guid, size_t max_packet_size,
+    const std::function<bool(std::string_view header, std::string_view chunk)>& sink,
+    std::string* error);
+
+bool emitXmpApp1Payloads(
+    std::string_view xml, std::string_view standard_xmp_for_extended,
+    std::string_view extended_guid, size_t max_packet_size,
+    const std::function<bool(std::string_view header, std::string_view body)>& sink,
+    std::string* error);
 
 /*
  * This method generates XMP metadata for the recovery map image.

@@ -1158,9 +1158,16 @@ class XmpMergeXmlHandler : public XmlHandler {
 
   DataMatchResult ElementContent(const XmlTokenContext& context) override {
     if (!FinalizePendingElement()) valid_ = false;
-    if (!stack_.empty() && stack_.back() == root_index_) {
-      string value;
-      if (!context.BuildTokenValue(&value) || !IsOuterWhitespace(value)) valid_ = false;
+    if (!stack_.empty()) {
+      const XmpElementSpan& parent = elements_[stack_.back()];
+      const bool packet_structure =
+          stack_.back() == root_index_ ||
+          (parent.local_name == "xmpmeta" && parent.uri == "adobe:ns:meta/") ||
+          (parent.local_name == "RDF" && parent.uri == kRdfUri);
+      if (packet_structure) {
+        string value;
+        if (!context.BuildTokenValue(&value) || !IsOuterWhitespace(value)) valid_ = false;
+      }
     }
     return context.GetResult();
   }
@@ -1485,21 +1492,23 @@ void ClassifyPrimaryDescription(const vector<XmpElementSpan>& elements, size_t d
   for (const XmpElementSpan& child : elements) {
     if (child.parent != desc_idx) continue;
     if (IsGainMapPropertyUri(child.uri)) *has_removable = true;
-    else *has_user = true;
+    else
+      *has_user = true;
   }
 }
 
 enum class PrimaryXmpKind { kStructural, kDescriptive, kOther };
 
-PrimaryXmpKind ClassifyPrimaryXmp(const string& xml, bool moving_descriptions = false) {
+PrimaryXmpKind ClassifyPrimaryXmp(std::string_view xml, bool* has_typed_node = nullptr) {
   ParsedXmpPacket packet;
   if (!ParseXmpPacket(xml, &packet)) return PrimaryXmpKind::kOther;
   bool structural = false;
   bool descriptive = packet.all_descriptions.size() != packet.primary_descriptions.size();
+  if (has_typed_node != nullptr) *has_typed_node = false;
   for (const auto& node : packet.elements()) {
     if (node.parent == packet.rdf_root &&
         (node.uri != kRdfUri || node.local_name != "Description")) {
-      if (moving_descriptions) return PrimaryXmpKind::kOther;
+      if (has_typed_node != nullptr) *has_typed_node = true;
       descriptive = true;
     }
   }
@@ -1513,7 +1522,7 @@ PrimaryXmpKind ClassifyPrimaryXmp(const string& xml, bool moving_descriptions = 
   return structural ? PrimaryXmpKind::kStructural : PrimaryXmpKind::kDescriptive;
 }
 
-bool IsExtendedXmpGuid(const string& guid) {
+bool IsExtendedXmpGuid(std::string_view guid) {
   if (guid.size() != 32) return false;
   for (char value : guid) {
     if (!((value >= '0' && value <= '9') || (value >= 'A' && value <= 'F'))) return false;
@@ -1521,8 +1530,9 @@ bool IsExtendedXmpGuid(const string& guid) {
   return true;
 }
 
-bool ProcessExtendedXmpGuid(const string& xmp_data, const string* replacement_guid,
-                            string* guid_out, string* rewritten_xmp) {
+bool ProcessExtendedXmpGuid(std::string_view xmp_data, const std::string_view* replacement_guid,
+                            string* guid_out, string* rewritten_xmp,
+                            const ParsedXmpPacket* pre_parsed = nullptr) {
   if (guid_out != nullptr) guid_out->clear();
   if (replacement_guid != nullptr && rewritten_xmp == nullptr) return false;
   if (replacement_guid != nullptr && !replacement_guid->empty() &&
@@ -1536,9 +1546,13 @@ bool ProcessExtendedXmpGuid(const string& xmp_data, const string* replacement_gu
     return true;
   }
 
-  ParsedXmpPacket pkt;
-  if (!ParseXmpPacket(clean_xmp, &pkt)) return false;
+  ParsedXmpPacket parsed;
+  if (pre_parsed == nullptr) {
+    if (!ParseXmpPacket(clean_xmp, &parsed)) return false;
+    pre_parsed = &parsed;
+  }
 
+  const ParsedXmpPacket& pkt = *pre_parsed;
   const vector<XmpElementSpan>& elements = pkt.elements();
   vector<pair<size_t, size_t>> edits;
   string found_guid;
@@ -1579,8 +1593,12 @@ bool ProcessExtendedXmpGuid(const string& xmp_data, const string* replacement_gu
         return false;
       }
       size_t value_end = element.end_begin;
-      while (value_begin < value_end && IsXmlWhitespace(pkt.parse_xml[value_begin])) ++value_begin;
-      while (value_end > value_begin && IsXmlWhitespace(pkt.parse_xml[value_end - 1])) --value_end;
+      while (value_begin < value_end && IsXmlWhitespace(pkt.parse_xml[value_begin])) {
+        ++value_begin;
+      }
+      while (value_end > value_begin && IsXmlWhitespace(pkt.parse_xml[value_end - 1])) {
+        --value_end;
+      }
       const string guid = pkt.parse_xml.substr(value_begin, value_end - value_begin);
       if (!IsExtendedXmpGuid(guid) || (!found_guid.empty() && found_guid != guid)) return false;
       found_guid = guid;
@@ -1746,15 +1764,35 @@ string MergePrimaryXmp(std::string_view existing_xmp, size_t secondary_image_len
 
 }  // namespace
 
-bool getExtendedXmpGuidFromXmp(const string& xmp_data, string* guid) {
+bool getExtendedXmpGuidFromXmp(std::string_view xmp_data, string* guid) {
   if (guid == nullptr) return false;
   return ProcessExtendedXmpGuid(xmp_data, nullptr, guid, nullptr);
 }
 
-bool replaceExtendedXmpGuidInXmp(const string& xmp_data, const string& new_guid,
+bool replaceExtendedXmpGuidInXmp(std::string_view xmp_data, std::string_view new_guid,
                                  string* rewritten_xmp) {
   if (rewritten_xmp == nullptr) return false;
   return ProcessExtendedXmpGuid(xmp_data, &new_guid, nullptr, rewritten_xmp);
+}
+
+uhdr_error_info_t validateCompleteXmp(std::string_view xml) {
+  uhdr_error_info_t status = g_no_error;
+  string linked_guid;
+  if (!getExtendedXmpGuidFromXmp(xml, &linked_guid)) {
+    status.error_code = UHDR_CODEC_INVALID_PARAM;
+    status.has_detail = 1;
+    snprintf(status.detail, sizeof status.detail,
+             "XMP packet is malformed or has an invalid Extended XMP link");
+    return status;
+  }
+  if (!linked_guid.empty()) {
+    status.error_code = UHDR_CODEC_INVALID_PARAM;
+    status.has_detail = 1;
+    snprintf(status.detail, sizeof status.detail,
+             "linked Extended XMP must be assembled before encoding or emission");
+    return status;
+  }
+  return g_no_error;
 }
 
 std::string_view stripXmpApp1HeaderView(const void* data, size_t size, bool trim_trailing_nulls) {
@@ -1858,20 +1896,36 @@ bool stripGainMapFromXmp(std::string_view xmp_data, std::string* stripped_xmp) {
   return true;
 }
 
-static bool MergeXmpDescriptions(const std::string& standard_xmp, const std::string& extended_xmp,
-                                 std::string* merged_xmp, bool retain_structure) {
+bool mergeStandardAndExtendedXmp(std::string_view standard_xmp, std::string_view extended_xmp,
+                                 std::string* merged_xmp, bool strip_gain_map, size_t max_size) {
   if (merged_xmp == nullptr) return false;
+  merged_xmp->clear();
+  const std::string_view clean_std = TrimTrailingNulls(standard_xmp);
   const std::string_view clean_ext = TrimTrailingNulls(extended_xmp);
+  if (clean_std.size() > max_size || clean_ext.size() > max_size) return false;
+
+  ParsedXmpPacket ext_pkt;
+  if (!clean_ext.empty()) {
+    if (!ParseXmpPacket(clean_ext, &ext_pkt)) return false;
+    string nested_guid;
+    if (!ProcessExtendedXmpGuid(clean_ext, nullptr, &nested_guid, nullptr, &ext_pkt) ||
+        !nested_guid.empty()) {
+      return false;
+    }
+  }
 
   string std_without_guid;
   string std_user_only;
-  if (!replaceExtendedXmpGuidInXmp(standard_xmp, "", &std_without_guid)) return false;
-  if (retain_structure) {
-    std_user_only = std::move(std_without_guid);
-  } else if (!stripGainMapFromXmp(std_without_guid, &std_user_only)) {
+  if (!replaceExtendedXmpGuidInXmp(clean_std, {}, &std_without_guid)) {
     return false;
   }
+  if (strip_gain_map) {
+    if (!stripGainMapFromXmp(std_without_guid, &std_user_only)) return false;
+  } else {
+    std_user_only = std::move(std_without_guid);
+  }
   if (std_user_only.empty()) {
+    if (clean_ext.size() > max_size) return false;
     merged_xmp->assign(clean_ext.data(), clean_ext.size());
     return true;
   }
@@ -1890,8 +1944,9 @@ static bool MergeXmpDescriptions(const std::string& standard_xmp, const std::str
     if (is_primary) {
       ClassifyPrimaryDescription(std_elements, desc_idx, &has_removable, &has_user);
     }
-    if (!is_primary || has_user || (retain_structure && has_removable))
+    if (!is_primary || has_user || (!strip_gain_map && has_removable)) {
       retained_descriptions.push_back(desc_idx);
+    }
   }
 
   if (retained_descriptions.empty()) {
@@ -1903,13 +1958,15 @@ static bool MergeXmpDescriptions(const std::string& standard_xmp, const std::str
     return true;
   }
 
-  ParsedXmpPacket ext_pkt;
-  if (!ParseXmpPacket(clean_ext, &ext_pkt)) return false;
   const vector<XmpElementSpan>& ext_elements = ext_pkt.elements();
-  if (ext_elements[ext_pkt.rdf_root].self_closing ||
-      ext_elements[ext_pkt.rdf_root].end_begin <= ext_elements[ext_pkt.rdf_root].start_begin) {
-    return false;
+  const XmpElementSpan& ext_rdf = ext_elements[ext_pkt.rdf_root];
+  if (ext_rdf.self_closing) {
+    // The Extended packet contributes no RDF properties, so the stripped Standard packet is
+    // already the complete profile and does not need to be inserted into a synthetic RDF root.
+    *merged_xmp = std_user_only;
+    return true;
   }
+  if (ext_rdf.end_begin <= ext_rdf.start_begin) return false;
   size_t ext_rdf_open_end = 0;
   if (!FindXmlMarkupEnd(ext_pkt.parse_xml, ext_elements[ext_pkt.rdf_root].start_begin,
                         &ext_rdf_open_end) ||
@@ -1959,9 +2016,20 @@ static bool MergeXmpDescriptions(const std::string& standard_xmp, const std::str
     }
     return result;
   };
-  auto format_xml_attr = [](const string& name, const string& value) {
+  auto append_xml_attr = [max_size](string* output, std::string_view name, std::string_view value) {
+    if (output->size() > max_size || name.size() > max_size - output->size() ||
+        value.size() > max_size - output->size() - name.size() ||
+        4 > max_size - output->size() - name.size() - value.size()) {
+      return false;
+    }
     const char quote = (value.find('"') == string::npos) ? '"' : '\'';
-    return string(" ") + name + "=" + quote + value + quote;
+    output->push_back(' ');
+    output->append(name.data(), name.size());
+    output->push_back('=');
+    output->push_back(quote);
+    output->append(value.data(), value.size());
+    output->push_back(quote);
+    return true;
   };
 
   const vector<XmpNamespaceDeclaration> std_ancestor_ns = collect_ancestor_ns(std_pkt);
@@ -1982,33 +2050,34 @@ static bool MergeXmpDescriptions(const std::string& standard_xmp, const std::str
       if (find_ns(desc.namespace_declarations, decl.prefix)) continue;
       const string* ext_uri = find_ns(ext_ancestor_ns, decl.prefix);
       if (!ext_uri || *ext_uri != decl.uri) {
-        extra_attrs +=
-            format_xml_attr(decl.prefix.empty() ? "xmlns" : "xmlns:" + decl.prefix, decl.uri);
+        const string name = decl.prefix.empty() ? "xmlns" : "xmlns:" + decl.prefix;
+        if (!append_xml_attr(&extra_attrs, name, decl.uri)) return false;
       }
     }
     if (!find_ns(desc.namespace_declarations, "") && !find_ns(std_ancestor_ns, "")) {
       if (const string* ext_def = find_ns(ext_ancestor_ns, ""); ext_def && !ext_def->empty()) {
-        extra_attrs += format_xml_attr("xmlns", "");
+        if (!append_xml_attr(&extra_attrs, "xmlns", "")) return false;
       }
     }
     for (const auto& xml_attr : std_ancestor_xml_attrs) {
       if (find_xml_attr(desc.attributes, xml_attr.local_name)) continue;
       const string* ext_val = find_xml_attr(ext_ancestor_xml_attrs, xml_attr.local_name);
       if (!ext_val || *ext_val != xml_attr.value) {
-        extra_attrs += format_xml_attr("xml:" + xml_attr.local_name, xml_attr.value);
+        const string name = "xml:" + xml_attr.local_name;
+        if (!append_xml_attr(&extra_attrs, name, xml_attr.value)) return false;
       }
     }
     if (!find_xml_attr(desc.attributes, "lang") && !find_xml_attr(std_ancestor_xml_attrs, "lang")) {
       if (const string* ext_lang = find_xml_attr(ext_ancestor_xml_attrs, "lang");
           ext_lang && !ext_lang->empty()) {
-        extra_attrs += format_xml_attr("xml:lang", "");
+        if (!append_xml_attr(&extra_attrs, "xml:lang", "")) return false;
       }
     }
 
-    // Each moved description may inherit namespace declarations from the same ancestor.
-    if (retain_structure && static_cast<uint64_t>(descriptions_to_insert.size()) +
-                                    extra_attrs.size() + (desc.end_end - desc.start_begin) >
-                                static_cast<uint64_t>(standard_xmp.size()) + extended_xmp.size()) {
+    const size_t description_size = desc.end_end - desc.start_begin;
+    if (descriptions_to_insert.size() > max_size ||
+        extra_attrs.size() > max_size - descriptions_to_insert.size() ||
+        description_size > max_size - descriptions_to_insert.size() - extra_attrs.size()) {
       return false;
     }
     if (extra_attrs.empty()) {
@@ -2030,6 +2099,10 @@ static bool MergeXmpDescriptions(const std::string& standard_xmp, const std::str
   }
 
   const size_t insert_pos = ext_rdf_open_end - kSyntheticOffset;
+  if (descriptions_to_insert.size() > max_size ||
+      clean_ext.size() > max_size - descriptions_to_insert.size()) {
+    return false;
+  }
   string result;
   result.reserve(clean_ext.size() + descriptions_to_insert.size());
   result.append(clean_ext.data(), insert_pos);
@@ -2039,33 +2112,356 @@ static bool MergeXmpDescriptions(const std::string& standard_xmp, const std::str
   return true;
 }
 
-bool mergeStandardAndExtendedXmp(const std::string& standard_xmp, const std::string& extended_xmp,
-                                 std::string* merged_xmp) {
-  return MergeXmpDescriptions(standard_xmp, extended_xmp, merged_xmp, false);
+bool assembleExtendedXmpPacket(const std::string& linked_guid,
+                               const uhdr_xmp_block_t* app1_payloads, size_t app1_payload_count,
+                               size_t max_packet_size, std::string* packet,
+                               std::vector<ExtendedXmpChunkInfo>* chunks, std::string* error) {
+  if (packet == nullptr || chunks == nullptr || error == nullptr) return false;
+  packet->clear();
+  chunks->clear();
+  error->clear();
+  if (!IsExtendedXmpGuid(linked_guid)) {
+    *error = "standard XMP contains an invalid Extended XMP GUID";
+    return false;
+  }
+
+  constexpr size_t kNamespaceSize = kAdobeExtendedXmpApp1NamespaceSize;
+  const size_t effective_max =
+      (std::min)(max_packet_size, static_cast<size_t>((std::numeric_limits<uint32_t>::max)()));
+  if (app1_payload_count != 0 && app1_payloads == nullptr) {
+    *error = "APP1 payload array is null";
+    return false;
+  }
+  uint32_t total_size = 0;
+  size_t covered_size = 0;
+  for (size_t index = 0; index < app1_payload_count; ++index) {
+    const uhdr_xmp_block_t& block = app1_payloads[index];
+    if (block.data == nullptr && block.size != 0) {
+      *error = "APP1 payload has a null data pointer and non-zero size";
+      return false;
+    }
+    if (block.size < kNamespaceSize + 32) continue;
+    const auto* payload = static_cast<const uint8_t*>(block.data);
+    if (memcmp(payload, kAdobeExtendedXmpApp1Namespace.data(), kNamespaceSize) != 0 ||
+        memcmp(payload + kNamespaceSize, linked_guid.data(), linked_guid.size()) != 0) {
+      continue;
+    }
+    if (block.size < kExtendedXmpChunkHeaderSize) {
+      *error = "linked Extended XMP chunk has a truncated header";
+      return false;
+    }
+    const uint32_t chunk_total = (static_cast<uint32_t>(payload[kNamespaceSize + 32]) << 24) |
+                                 (static_cast<uint32_t>(payload[kNamespaceSize + 33]) << 16) |
+                                 (static_cast<uint32_t>(payload[kNamespaceSize + 34]) << 8) |
+                                 static_cast<uint32_t>(payload[kNamespaceSize + 35]);
+    const uint32_t chunk_offset = (static_cast<uint32_t>(payload[kNamespaceSize + 36]) << 24) |
+                                  (static_cast<uint32_t>(payload[kNamespaceSize + 37]) << 16) |
+                                  (static_cast<uint32_t>(payload[kNamespaceSize + 38]) << 8) |
+                                  static_cast<uint32_t>(payload[kNamespaceSize + 39]);
+    const size_t data_size = block.size - kExtendedXmpChunkHeaderSize;
+    if (chunk_total == 0 || chunk_total > effective_max || chunk_offset > chunk_total ||
+        data_size == 0 || data_size > chunk_total - chunk_offset ||
+        data_size > effective_max - covered_size ||
+        (total_size != 0 && total_size != chunk_total)) {
+      *error = chunk_total > effective_max
+                   ? "linked Extended XMP packet exceeds the configured size limit"
+                   : "linked Extended XMP chunk has invalid bounds or length";
+      return false;
+    }
+    total_size = chunk_total;
+    covered_size += data_size;
+    chunks->push_back({index, chunk_offset, kExtendedXmpChunkHeaderSize, data_size});
+  }
+  if (chunks->empty()) {
+    *error = "incomplete linked Extended XMP: matching chunks are missing";
+    return false;
+  }
+
+  std::sort(chunks->begin(), chunks->end(),
+            [](const ExtendedXmpChunkInfo& left, const ExtendedXmpChunkInfo& right) {
+              return left.offset < right.offset;
+            });
+  size_t next_offset = 0;
+  for (const ExtendedXmpChunkInfo& chunk : *chunks) {
+    if (chunk.offset > next_offset) {
+      *error = "incomplete linked Extended XMP: chunks contain a gap";
+      return false;
+    }
+    if (chunk.offset < next_offset) {
+      *error = "linked Extended XMP chunks overlap";
+      return false;
+    }
+    next_offset += chunk.data_size;
+  }
+  if (next_offset != total_size) {
+    *error = "incomplete linked Extended XMP: chunks do not cover the declared packet";
+    return false;
+  }
+
+  packet->reserve(total_size);
+  for (const ExtendedXmpChunkInfo& chunk : *chunks) {
+    const uhdr_xmp_block_t& block = app1_payloads[chunk.segment_index];
+    const auto* payload = static_cast<const char*>(block.data);
+    packet->append(payload + chunk.data_offset, chunk.data_size);
+  }
+  if (computeMd5Guid(reinterpret_cast<const uint8_t*>(packet->data()), packet->size()) !=
+      linked_guid) {
+    packet->clear();
+    *error = "linked Extended XMP packet MD5 does not match its GUID";
+    return false;
+  }
+  return true;
 }
 
-bool resolveLinkedPrimaryXmp(const std::string& standard, const std::string& extension,
-                             std::string* resolved) {
-  return ClassifyPrimaryXmp(standard, /*moving_descriptions=*/true) == PrimaryXmpKind::kDescriptive &&
-         mergeStandardAndExtendedXmp(standard, extension, resolved) &&
-         ClassifyPrimaryXmp(*resolved) == PrimaryXmpKind::kDescriptive;
+static bool resolveStandardXmp(std::string_view standard_xml,
+                               const uhdr_xmp_block_t* app1_payloads,
+                               size_t app1_payload_count, bool saw_extended,
+                               size_t max_packet_size, std::string* packet, std::string* error,
+                               bool* has_extension = nullptr) {
+  if (packet == nullptr || error == nullptr) return false;
+  packet->clear();
+  if (has_extension != nullptr) *has_extension = false;
+  std::string linked_guid;
+  if (!getExtendedXmpGuidFromXmp(standard_xml, &linked_guid)) {
+    *error = "standard XMP is malformed or has an invalid Extended XMP link";
+    return false;
+  }
+  if (linked_guid.empty()) {
+    if (saw_extended) {
+      *error = "incomplete linked Extended XMP: standard packet has no link";
+      return false;
+    }
+    packet->assign(standard_xml.data(), standard_xml.size());
+    return true;
+  }
+  if (has_extension != nullptr) *has_extension = true;
+
+  std::string extended_packet;
+  vector<ExtendedXmpChunkInfo> chunks;
+  if (!assembleExtendedXmpPacket(linked_guid, app1_payloads, app1_payload_count, max_packet_size,
+                                 &extended_packet, &chunks, error)) {
+    return false;
+  }
+  if (!mergeStandardAndExtendedXmp(standard_xml, extended_packet, packet,
+                                   /*strip_gain_map=*/false, max_packet_size)) {
+    packet->clear();
+    *error = "unable to strictly merge standard and Extended XMP packets";
+    return false;
+  }
+  return true;
 }
 
-bool mergePrimaryXmpPair(const std::string& first, const std::string& second, std::string* output) {
-  const auto first_kind = ClassifyPrimaryXmp(first);
-  const auto second_kind = ClassifyPrimaryXmp(second);
-  if (first_kind == PrimaryXmpKind::kStructural && second_kind == PrimaryXmpKind::kDescriptive) {
-    return MergeXmpDescriptions(first, second, output, true);
+bool assemblePrimaryXmpPair(std::string_view first, std::string_view second,
+                            const uhdr_xmp_block_t* app1_payloads, size_t app1_payload_count,
+                            bool saw_extended, size_t max_packet_size, std::string* packet,
+                            std::string* error) {
+  bool first_typed, second_typed;
+  const auto first_kind = ClassifyPrimaryXmp(first, &first_typed);
+  const auto second_kind = ClassifyPrimaryXmp(second, &second_typed);
+  if (first_kind == PrimaryXmpKind::kDescriptive && second_kind == PrimaryXmpKind::kStructural) {
+    std::swap(first, second);
+    std::swap(first_typed, second_typed);
+  } else if (first_kind != PrimaryXmpKind::kStructural || second_kind != PrimaryXmpKind::kDescriptive) {
+    *error = "frame contains multiple different standard XMP packets";
+    return false;
   }
-  if (second_kind == PrimaryXmpKind::kStructural && first_kind == PrimaryXmpKind::kDescriptive) {
-    return MergeXmpDescriptions(second, first, output, true);
+
+  std::string descriptive;
+  bool linked = false;
+  if (!resolveStandardXmp(second, app1_payloads, app1_payload_count, saw_extended,
+                          max_packet_size, &descriptive, error, &linked)) return false;
+  if (linked && (second_typed || ClassifyPrimaryXmp(descriptive) != PrimaryXmpKind::kDescriptive)) {
+    *error = "linked descriptive XMP contains RDF nodes that cannot be merged safely";
+    return false;
   }
-  return false;
+  // Limit repeated inherited declarations to the input pair's size, in addition to the
+  // descriptive packet already present in the result. APP1 and Extended XMP sizes fit in 32 bits.
+  const uint64_t pair_limit = first.size() + 2 * static_cast<uint64_t>(descriptive.size());
+  const size_t limit = static_cast<size_t>((std::min<uint64_t>)(max_packet_size, pair_limit));
+  if (!mergeStandardAndExtendedXmp(first, descriptive, packet, /*strip_gain_map=*/false, limit)) {
+    *error = "unable to strictly merge distinct standard XMP packets";
+    return false;
+  }
+  return true;
+}
+
+bool assembleXmpApp1Payloads(const uhdr_xmp_block_t* app1_payloads, size_t app1_payload_count,
+                             size_t max_packet_size, std::string* packet, std::string* error) {
+  if (packet == nullptr || error == nullptr) return false;
+  packet->clear();
+  error->clear();
+  if (app1_payload_count != 0 && app1_payloads == nullptr) {
+    *error = "APP1 payload array is null";
+    return false;
+  }
+  const size_t effective_max =
+      (std::min)(max_packet_size, static_cast<size_t>((std::numeric_limits<uint32_t>::max)()));
+  string_view standard_packets[2];
+  size_t standard_packet_count = 0;
+  bool saw_extended = false;
+  for (size_t index = 0; index < app1_payload_count; ++index) {
+    const uhdr_xmp_block_t& block = app1_payloads[index];
+    if (block.data == nullptr && block.size != 0) {
+      *error = "APP1 payload has a null data pointer and non-zero size";
+      return false;
+    }
+    if (block.size == 0) continue;
+    if (block.size > kJpegSegmentMaxLength - 2) {
+      *error = "APP1 payload exceeds the JPEG segment size limit";
+      return false;
+    }
+    const auto* bytes = static_cast<const char*>(block.data);
+    if (block.size >= kAdobeXmpApp1NamespaceSize &&
+        memcmp(bytes, kAdobeXmpApp1Namespace.data(), kAdobeXmpApp1NamespaceSize) == 0) {
+      const std::string_view xml(bytes + kAdobeXmpApp1NamespaceSize,
+                                 block.size - kAdobeXmpApp1NamespaceSize);
+      const std::string_view clean = TrimTrailingNulls(xml);
+      if (clean.empty()) continue;
+      if (clean.size() > effective_max) {
+        *error = "standard XMP packet exceeds the configured size limit";
+        return false;
+      }
+      if (std::find(standard_packets, standard_packets + standard_packet_count, clean) ==
+          standard_packets + standard_packet_count) {
+        if (standard_packet_count == 2) {
+          *error = "frame contains multiple different standard XMP packets";
+          return false;
+        }
+        standard_packets[standard_packet_count++] = clean;
+      }
+    } else if (block.size >= kAdobeExtendedXmpApp1NamespaceSize &&
+               memcmp(bytes, kAdobeExtendedXmpApp1Namespace.data(),
+                      kAdobeExtendedXmpApp1NamespaceSize) == 0) {
+      saw_extended = true;
+    }
+  }
+
+  if (standard_packet_count == 0) {
+    if (saw_extended) {
+      *error = "incomplete linked Extended XMP: standard XMP link is missing";
+      return false;
+    }
+    return true;
+  }
+
+  if (standard_packet_count == 2) {
+    return assemblePrimaryXmpPair(standard_packets[0], standard_packets[1], app1_payloads,
+                                  app1_payload_count, saw_extended, effective_max, packet, error);
+  }
+
+  const std::string_view standard_xml = standard_packets[0];
+  return resolveStandardXmp(standard_xml, app1_payloads, app1_payload_count, saw_extended,
+                            effective_max, packet, error);
+}
+
+namespace {
+
+void AppendBigEndianU32(uint32_t value, char* bytes) {
+  bytes[0] = static_cast<char>((value >> 24) & 0xff);
+  bytes[1] = static_cast<char>((value >> 16) & 0xff);
+  bytes[2] = static_cast<char>((value >> 8) & 0xff);
+  bytes[3] = static_cast<char>(value & 0xff);
+}
+
+}  // namespace
+
+bool forEachExtendedXmpChunk(
+    std::string_view xml, std::string_view guid, size_t max_packet_size,
+    const std::function<bool(std::string_view header, std::string_view chunk)>& sink,
+    std::string* error) {
+  if (error == nullptr || !sink) return false;
+  error->clear();
+  xml = TrimTrailingNulls(xml);
+  const size_t effective_max =
+      (std::min)(max_packet_size, static_cast<size_t>((std::numeric_limits<uint32_t>::max)()));
+  if (xml.size() > effective_max) {
+    *error = "Extended XMP packet exceeds the configured size limit";
+    return false;
+  }
+  if (xml.empty()) return true;
+  if (!IsExtendedXmpGuid(guid)) {
+    *error = "Extended XMP GUID is invalid";
+    return false;
+  }
+
+  const uint32_t total_size = static_cast<uint32_t>(xml.size());
+  for (size_t offset = 0; offset < xml.size();) {
+    const size_t chunk_size = (std::min)(kExtendedXmpMaxChunkSize, xml.size() - offset);
+    char header[kExtendedXmpChunkHeaderSize];
+    size_t cursor = 0;
+    memcpy(header + cursor, kAdobeExtendedXmpApp1Namespace.data(),
+           kAdobeExtendedXmpApp1Namespace.size());
+    cursor += kAdobeExtendedXmpApp1Namespace.size();
+    header[cursor++] = '\0';
+    memcpy(header + cursor, guid.data(), guid.size());
+    cursor += guid.size();
+    AppendBigEndianU32(total_size, header + cursor);
+    cursor += sizeof(uint32_t);
+    AppendBigEndianU32(static_cast<uint32_t>(offset), header + cursor);
+    cursor += sizeof(uint32_t);
+    if (!sink(std::string_view(header, cursor), xml.substr(offset, chunk_size))) {
+      *error = "Extended XMP chunk sink rejected a chunk";
+      return false;
+    }
+    offset += chunk_size;
+  }
+  return true;
+}
+
+bool emitXmpApp1Payloads(std::string_view xml, std::string_view standard_xmp_for_extended,
+                         std::string_view extended_guid, size_t max_packet_size,
+                         const std::function<bool(std::string_view, std::string_view)>& sink,
+                         std::string* error) {
+  if (error == nullptr || !sink) return false;
+  error->clear();
+  xml = TrimTrailingNulls(xml);
+  if (xml.empty()) return true;
+  if (xml.size() > max_packet_size || xml.size() > (std::numeric_limits<uint32_t>::max)()) {
+    *error = "XMP packet exceeds the configured size limit";
+    return false;
+  }
+
+  if (extended_guid.empty() && xml.size() <= kMaxStandardXmpPayload) {
+    const size_t payload_size = kAdobeXmpApp1Header.size() + xml.size();
+    if (payload_size + 2 > kJpegSegmentMaxLength) {
+      *error = "standard XMP payload exceeds JPEG APP1 capacity";
+      return false;
+    }
+    if (!sink(kAdobeXmpApp1Header, xml)) {
+      *error = "XMP APP1 sink rejected the standard payload";
+      return false;
+    }
+    return true;
+  }
+
+  string computed_guid;
+  if (extended_guid.empty()) {
+    computed_guid = computeMd5Guid(reinterpret_cast<const uint8_t*>(xml.data()), xml.size());
+    extended_guid = computed_guid;
+  }
+  if (!IsExtendedXmpGuid(extended_guid)) {
+    *error = "Extended XMP GUID is invalid";
+    return false;
+  }
+  string generated_standard_xmp;
+  if (standard_xmp_for_extended.empty()) {
+    generated_standard_xmp = generateStandardXmpWithExtendedGuid(string(extended_guid));
+    standard_xmp_for_extended = generated_standard_xmp;
+  }
+  if (standard_xmp_for_extended.size() > kMaxStandardXmpPayload) {
+    *error = "standard XMP link exceeds JPEG APP1 capacity";
+    return false;
+  }
+  if (!sink(kAdobeXmpApp1Header, standard_xmp_for_extended)) {
+    *error = "XMP APP1 sink rejected the standard link";
+    return false;
+  }
+
+  return forEachExtendedXmpChunk(xml, extended_guid, max_packet_size, sink, error);
 }
 
 string generateXmpForPrimaryImage(size_t secondary_image_length,
-                                  uhdr_gainmap_metadata_ext_t& metadata,
-                                  uhdr_mem_block_t* user_xmp,
+                                  uhdr_gainmap_metadata_ext_t& metadata, uhdr_mem_block_t* user_xmp,
                                   const std::string& extended_xmp_guid) {
   if (user_xmp != nullptr && user_xmp->data != nullptr && user_xmp->data_sz > 0) {
     const std::string_view existing_xmp =

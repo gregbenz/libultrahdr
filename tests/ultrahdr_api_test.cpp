@@ -60,6 +60,13 @@ static std::string makeLargeXmp(size_t size) {
   return prefix + std::string(size - prefix.size() - suffix.size(), 'X') + suffix;
 }
 
+static std::string makeSmallOrdinaryXmp() {
+  return "<x:xmpmeta xmlns:x=\"adobe:ns:meta/\"><rdf:RDF "
+         "xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\"><rdf:Description "
+         "rdf:about=\"\" xmlns:dc=\"http://purl.org/dc/elements/1.1/\">"
+         "<dc:title>Seed profile</dc:title></rdf:Description></rdf:RDF></x:xmpmeta>";
+}
+
 static std::vector<uint8_t> makeSmallHdrData() {
   const uint16_t pixel[] = {0x3c00, 0x4000, 0x3800, 0x3c00};
   std::vector<uint8_t> data(8 * 8 * sizeof(pixel));
@@ -274,6 +281,73 @@ static bool reverseExtendedXmpSegments(std::vector<uint8_t>* jpeg) {
   reordered.insert(reordered.end(), jpeg->begin() + segments.back().end, jpeg->end());
   *jpeg = std::move(reordered);
   return true;
+}
+
+static std::vector<uint8_t> makeXmpApp1Payload(std::string_view signature, std::string_view body) {
+  std::vector<uint8_t> payload(signature.begin(), signature.end());
+  payload.push_back(0);
+  payload.insert(payload.end(), body.begin(), body.end());
+  return payload;
+}
+
+static std::vector<std::vector<uint8_t>> makeExtendedXmpApp1Payloads(std::string_view xml,
+                                                                     std::string_view guid) {
+  constexpr std::string_view kExtensionNamespace = "http://ns.adobe.com/xmp/extension/";
+  auto append_big_endian_u32 = [](uint32_t value, std::vector<uint8_t>* output) {
+    output->push_back(static_cast<uint8_t>((value >> 24) & 0xff));
+    output->push_back(static_cast<uint8_t>((value >> 16) & 0xff));
+    output->push_back(static_cast<uint8_t>((value >> 8) & 0xff));
+    output->push_back(static_cast<uint8_t>(value & 0xff));
+  };
+
+  std::vector<std::vector<uint8_t>> payloads;
+  const uint32_t total_size = static_cast<uint32_t>(xml.size());
+  for (size_t offset = 0; offset < xml.size();) {
+    const size_t chunk_size = (std::min)(kExtendedXmpMaxChunkSize, xml.size() - offset);
+    std::vector<uint8_t> payload(kExtensionNamespace.begin(), kExtensionNamespace.end());
+    payload.push_back(0);
+    payload.insert(payload.end(), guid.begin(), guid.end());
+    append_big_endian_u32(total_size, &payload);
+    append_big_endian_u32(static_cast<uint32_t>(offset), &payload);
+    payload.insert(payload.end(), xml.begin() + static_cast<ptrdiff_t>(offset),
+                    xml.begin() + static_cast<ptrdiff_t>(offset + chunk_size));
+    payloads.push_back(std::move(payload));
+    offset += chunk_size;
+  }
+  return payloads;
+}
+
+static std::string getXmpBlocksPacket(const uhdr_xmp_blocks_t* blocks) {
+  const uhdr_xmp_block_t item = uhdr_xmp_blocks_get_at(blocks, 0);
+  if (item.data == nullptr || uhdr_xmp_blocks_get_at(blocks, 1).data != nullptr) return {};
+  return std::string(static_cast<const char*>(item.data), item.size);
+}
+
+static std::vector<uhdr_xmp_block_t> getXmpBlocks(const uhdr_xmp_blocks_t* blocks) {
+  std::vector<uhdr_xmp_block_t> result;
+  for (size_t index = 0;; ++index) {
+    const uhdr_xmp_block_t item = uhdr_xmp_blocks_get_at(blocks, index);
+    if (item.data == nullptr) return result;
+    result.push_back(item);
+  }
+}
+
+using XmpBlocksOwner = std::unique_ptr<uhdr_xmp_blocks_t, decltype(&uhdr_xmp_blocks_destroy)>;
+
+static uhdr_error_info_t assembleXmpApp1(const uhdr_xmp_block_t* payloads, size_t count,
+                                         size_t max_size, XmpBlocksOwner* result) {
+  uhdr_xmp_blocks_t* raw = nullptr;
+  const uhdr_error_info_t status = uhdr_jpeg_xmp_assemble_app1(payloads, count, max_size, &raw);
+  result->reset(raw);
+  return status;
+}
+
+static uhdr_error_info_t emitXmpApp1(const uhdr_xmp_block_t* packet, size_t max_size,
+                                     uint32_t flags, XmpBlocksOwner* result) {
+  uhdr_xmp_blocks_t* raw = nullptr;
+  const uhdr_error_info_t status = uhdr_jpeg_xmp_emit_app1(packet, max_size, flags, &raw);
+  result->reset(raw);
+  return status;
 }
 
 static std::string makeLargeGainMapOnlyXmp(size_t size) {
@@ -1937,13 +2011,15 @@ static bool makeUhdrJpegWithRawLinkedExtendedXmp(const uhdr_compressed_image_t* 
   const std::string ext_guid = computeMd5Guid(
       reinterpret_cast<const uint8_t*>(raw_ext_xmp.data()), raw_ext_xmp.size());
   const std::string std_xmp = generateStandardXmpWithExtendedGuid(ext_guid);
-  uhdr_mem_block_t std_xmp_block{const_cast<char*>(std_xmp.data()), std_xmp.size(), std_xmp.size()};
+  const std::string seed_xmp = makeSmallOrdinaryXmp();
+  uhdr_mem_block_t seed_xmp_block{const_cast<char*>(seed_xmp.data()), seed_xmp.size(),
+                                  seed_xmp.size()};
   EncoderPtr enc = makeEncoder();
   if (!enc) return false;
   uhdr_gainmap_metadata_t metadata = makeTestGainmapMetadata();
   if (configureJpegGainmapEncoder(enc.get(), const_cast<uhdr_compressed_image_t*>(sdr_compressed),
                                   const_cast<uhdr_compressed_image_t*>(sdr_compressed), &metadata,
-                                  &std_xmp_block)
+                                  &seed_xmp_block)
           .error_code != UHDR_CODEC_OK) {
     return false;
   }
@@ -1956,6 +2032,15 @@ static bool makeUhdrJpegWithRawLinkedExtendedXmp(const uhdr_compressed_image_t* 
   const std::vector<JpegSegmentSpan> std_segments =
       findApp1Segments(jpeg, "http://ns.adobe.com/xap/1.0/");
   if (std_segments.empty()) return false;
+
+  constexpr std::string_view kXmpNs = "http://ns.adobe.com/xap/1.0/";
+  const size_t std_len = 2 + kXmpNs.size() + 1 + std_xmp.size();
+  std::vector<uint8_t> std_seg = {
+      0xFF, 0xE1, static_cast<uint8_t>((std_len >> 8) & 0xFF),
+      static_cast<uint8_t>(std_len & 0xFF)};
+  std_seg.insert(std_seg.end(), kXmpNs.begin(), kXmpNs.end());
+  std_seg.push_back(0);
+  std_seg.insert(std_seg.end(), std_xmp.begin(), std_xmp.end());
 
   constexpr std::string_view kExtNs = "http://ns.adobe.com/xmp/extension/";
   std::vector<uint8_t> ext_segs;
@@ -1989,10 +2074,439 @@ static bool makeUhdrJpegWithRawLinkedExtendedXmp(const uhdr_compressed_image_t* 
     offset += chunk_sz;
   }
 
-  jpeg.insert(jpeg.begin() + static_cast<ptrdiff_t>(std_segments[0].end), ext_segs.begin(),
-              ext_segs.end());
+  std::vector<uint8_t> replacement = std::move(std_seg);
+  replacement.insert(replacement.end(), ext_segs.begin(), ext_segs.end());
+  jpeg.erase(jpeg.begin() + static_cast<ptrdiff_t>(std_segments[0].begin),
+             jpeg.begin() + static_cast<ptrdiff_t>(std_segments[0].end));
+  jpeg.insert(jpeg.begin() + static_cast<ptrdiff_t>(std_segments[0].begin), replacement.begin(),
+              replacement.end());
   *out_jpeg = std::move(jpeg);
   return true;
+}
+
+TEST_F(UltraHdrApiTest, PublicJpegXmpApp1AssemblyEmissionAndOptionalCleanup) {
+  XmpBlocksOwner absent(nullptr, &uhdr_xmp_blocks_destroy);
+  EXPECT_EQ(assembleXmpApp1(nullptr, 0, 0, &absent).error_code, UHDR_CODEC_OK);
+  EXPECT_EQ(absent, nullptr);
+  const uhdr_xmp_block_t absent_block = uhdr_xmp_blocks_get_at(absent.get(), 0);
+  EXPECT_EQ(absent_block.data, nullptr);
+  EXPECT_EQ(absent_block.size, 0u);
+
+  const std::string xml = makeSmallOrdinaryXmp();
+  const std::vector<uint8_t> standard_payload =
+      makeXmpApp1Payload("http://ns.adobe.com/xap/1.0/", xml);
+  const std::vector<uint8_t> unrelated_payload = makeXmpApp1Payload("Exif", "ignored");
+  const uhdr_xmp_block_t app1[] = {{unrelated_payload.data(), unrelated_payload.size()},
+                                   {standard_payload.data(), standard_payload.size()}};
+
+  XmpBlocksOwner assembled(nullptr, &uhdr_xmp_blocks_destroy);
+  uhdr_error_info_t status = assembleXmpApp1(app1, sizeof(app1) / sizeof(app1[0]),
+                                             (std::numeric_limits<size_t>::max)(), &assembled);
+  ASSERT_EQ(status.error_code, UHDR_CODEC_OK) << status.detail;
+  ASSERT_EQ(getXmpBlocksPacket(assembled.get()), xml);
+
+  const std::string assembled_xml = getXmpBlocksPacket(assembled.get());
+  const uhdr_xmp_block_t packet{assembled_xml.data(), assembled_xml.size()};
+  XmpBlocksOwner emitted(nullptr, &uhdr_xmp_blocks_destroy);
+  status = emitXmpApp1(&packet, xml.size(), 0, &emitted);
+  ASSERT_EQ(status.error_code, UHDR_CODEC_OK) << status.detail;
+  const uhdr_xmp_block_t output = uhdr_xmp_blocks_get_at(emitted.get(), 0);
+  ASSERT_NE(output.data, nullptr);
+  EXPECT_EQ(uhdr_xmp_blocks_get_at(emitted.get(), 1).data, nullptr);
+  const std::string output_payload(static_cast<const char*>(output.data), output.size);
+  EXPECT_EQ(output_payload, std::string("http://ns.adobe.com/xap/1.0/\0", 29) + xml);
+
+  XmpBlocksOwner too_small(nullptr, &uhdr_xmp_blocks_destroy);
+  status = emitXmpApp1(&packet, xml.size() - 1, 0, &too_small);
+  EXPECT_EQ(status.error_code, UHDR_CODEC_INVALID_PARAM);
+  EXPECT_EQ(too_small, nullptr);
+
+  const std::string mixed_xml =
+      "<x:xmpmeta xmlns:x=\"adobe:ns:meta/\"><rdf:RDF "
+      "xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\"><rdf:Description "
+      "rdf:about=\"\" xmlns:hdrgm=\"http://ns.adobe.com/hdr-gain-map/1.0/\" "
+      "xmlns:u=\"urn:test\" hdrgm:Version=\"1.0\"><u:caption>Keep this</u:caption>"
+      "</rdf:Description></rdf:RDF></x:xmpmeta>";
+  const uhdr_xmp_block_t mixed_packet{mixed_xml.data(), mixed_xml.size()};
+  XmpBlocksOwner preserved(nullptr, &uhdr_xmp_blocks_destroy);
+  status = emitXmpApp1(&mixed_packet, mixed_xml.size(), 0, &preserved);
+  ASSERT_EQ(status.error_code, UHDR_CODEC_OK) << status.detail;
+  const uhdr_xmp_block_t preserved_block = uhdr_xmp_blocks_get_at(preserved.get(), 0);
+  ASSERT_NE(preserved_block.data, nullptr);
+  EXPECT_EQ(uhdr_xmp_blocks_get_at(preserved.get(), 1).data, nullptr);
+  EXPECT_NE(
+      std::string(static_cast<const char*>(preserved_block.data), preserved_block.size)
+          .find("hdrgm:Version"),
+      std::string::npos);
+
+  XmpBlocksOwner cleaned(nullptr, &uhdr_xmp_blocks_destroy);
+  status = emitXmpApp1(&mixed_packet, mixed_xml.size(), UHDR_XMP_EMIT_STRIP_GAIN_MAP, &cleaned);
+  ASSERT_EQ(status.error_code, UHDR_CODEC_OK) << status.detail;
+  const uhdr_xmp_block_t cleaned_block = uhdr_xmp_blocks_get_at(cleaned.get(), 0);
+  ASSERT_NE(cleaned_block.data, nullptr);
+  EXPECT_EQ(uhdr_xmp_blocks_get_at(cleaned.get(), 1).data, nullptr);
+  const std::string cleaned_payload(static_cast<const char*>(cleaned_block.data),
+                                    cleaned_block.size);
+  EXPECT_EQ(cleaned_payload.find("hdrgm:Version"), std::string::npos);
+  EXPECT_NE(cleaned_payload.find("Keep this"), std::string::npos);
+}
+
+TEST_F(UltraHdrApiTest, PublicJpegXmpAssemblyPreservesOneStructuralAndOneDescriptivePacket) {
+  const std::string gain_map_xml =
+      "<x:xmpmeta xmlns:x=\"adobe:ns:meta/\"><r:RDF "
+      "xmlns:r=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\"><r:Description "
+      "r:about=\"\" xmlns:v=\"http://ns.adobe.com/hdr-gain-map/1.0/\" "
+      "xmlns:c=\"http://ns.google.com/photos/1.0/container/\" "
+      "xmlns:i=\"http://ns.google.com/photos/1.0/container/item/\" v:Version=\"1.0\">"
+      "<c:Directory><r:Seq><r:li r:parseType=\"Resource\"><c:Item "
+      "i:Semantic=\"GainMap\" i:Mime=\"image/jpeg\" i:Length=\"123\"/>"
+      "</r:li></r:Seq></c:Directory></r:Description></r:RDF></x:xmpmeta>";
+  const std::string descriptive_xml =
+      "<x:xmpmeta xmlns:x=\"adobe:ns:meta/\"><rdf:RDF "
+      "xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\"><rdf:Description "
+      "rdf:about=\"\" xmlns:dc=\"http://purl.org/dc/elements/1.1/\" "
+      "xmlns:hdrgm=\"urn:synthetic:ordinary-vocabulary\"><dc:title>Synthetic profile title"
+      "</dc:title><hdrgm:Version>Ordinary namespace value</hdrgm:Version>"
+      "</rdf:Description></rdf:RDF></x:xmpmeta>";
+  const std::vector<uint8_t> gain_map_payload =
+      makeXmpApp1Payload("http://ns.adobe.com/xap/1.0/", gain_map_xml);
+  const std::vector<uint8_t> descriptive_payload =
+      makeXmpApp1Payload("http://ns.adobe.com/xap/1.0/", descriptive_xml);
+
+  for (size_t order = 0; order < 2; ++order) {
+    const uhdr_xmp_block_t gain_map_block{gain_map_payload.data(), gain_map_payload.size()};
+    const uhdr_xmp_block_t descriptive_block{descriptive_payload.data(),
+                                             descriptive_payload.size()};
+    const uhdr_xmp_block_t app1[] = {order == 0 ? gain_map_block : descriptive_block,
+                                     order == 0 ? descriptive_block : gain_map_block};
+    XmpBlocksOwner assembled(nullptr, &uhdr_xmp_blocks_destroy);
+    const uhdr_error_info_t status = assembleXmpApp1(app1, 2, 100000, &assembled);
+    ASSERT_EQ(status.error_code, UHDR_CODEC_OK) << status.detail;
+    const std::string packet = getXmpBlocksPacket(assembled.get());
+    ASSERT_FALSE(packet.empty());
+    EXPECT_NE(packet.find("v:Version=\"1.0\""), std::string::npos);
+    EXPECT_NE(packet.find("c:Directory"), std::string::npos);
+    EXPECT_NE(packet.find("Synthetic profile title"), std::string::npos);
+    EXPECT_NE(packet.find("Ordinary namespace value"), std::string::npos);
+  }
+
+  const std::string other_description_xml =
+      "<x:xmpmeta xmlns:x=\"adobe:ns:meta/\"><rdf:RDF "
+      "xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\"><rdf:Description "
+      "rdf:about=\"\" xmlns:dc=\"http://purl.org/dc/elements/1.1/\">"
+      "<dc:description>Another synthetic packet</dc:description>"
+      "</rdf:Description></rdf:RDF></x:xmpmeta>";
+  const std::vector<uint8_t> other_description_payload =
+      makeXmpApp1Payload("http://ns.adobe.com/xap/1.0/", other_description_xml);
+  const uhdr_xmp_block_t ambiguous_app1[] = {
+      {descriptive_payload.data(), descriptive_payload.size()},
+      {other_description_payload.data(), other_description_payload.size()}};
+  XmpBlocksOwner ambiguous(nullptr, &uhdr_xmp_blocks_destroy);
+  uhdr_error_info_t status = assembleXmpApp1(ambiguous_app1, 2, 100000, &ambiguous);
+  EXPECT_EQ(status.error_code, UHDR_CODEC_INVALID_PARAM);
+  EXPECT_NE(std::string(status.detail).find("multiple different"), std::string::npos);
+  EXPECT_EQ(ambiguous, nullptr);
+
+  std::string other_gain_map_xml = gain_map_xml;
+  const size_t version_pos = other_gain_map_xml.find("v:Version=\"1.0\"");
+  ASSERT_NE(version_pos, std::string::npos);
+  other_gain_map_xml.replace(version_pos, strlen("v:Version=\"1.0\""), "v:Version=\"2.0\"");
+  const std::vector<uint8_t> other_gain_map_payload =
+      makeXmpApp1Payload("http://ns.adobe.com/xap/1.0/", other_gain_map_xml);
+  const uhdr_xmp_block_t duplicate_map_app1[] = {
+      {gain_map_payload.data(), gain_map_payload.size()},
+      {other_gain_map_payload.data(), other_gain_map_payload.size()}};
+  XmpBlocksOwner duplicate_map(nullptr, &uhdr_xmp_blocks_destroy);
+  status = assembleXmpApp1(duplicate_map_app1, 2, 100000, &duplicate_map);
+  EXPECT_EQ(status.error_code, UHDR_CODEC_INVALID_PARAM);
+  EXPECT_NE(std::string(status.detail).find("multiple different"), std::string::npos);
+  EXPECT_EQ(duplicate_map, nullptr);
+
+  std::string unsupported_gain_map_xml = gain_map_xml;
+  const std::string rdf_close = "</r:RDF>";
+  const size_t rdf_close_pos = unsupported_gain_map_xml.find(rdf_close);
+  ASSERT_NE(rdf_close_pos, std::string::npos);
+  unsupported_gain_map_xml.insert(rdf_close_pos,
+                                  "<u:TypedNode xmlns:u=\"urn:synthetic:unmerged-rdf-node\"/>"
+                                  );
+  const std::vector<uint8_t> unsupported_gain_map_payload =
+      makeXmpApp1Payload("http://ns.adobe.com/xap/1.0/", unsupported_gain_map_xml);
+  const uhdr_xmp_block_t unsupported_app1[] = {
+      {unsupported_gain_map_payload.data(), unsupported_gain_map_payload.size()},
+      {descriptive_payload.data(), descriptive_payload.size()}};
+  XmpBlocksOwner unsupported(nullptr, &uhdr_xmp_blocks_destroy);
+  status = assembleXmpApp1(unsupported_app1, 2, 100000, &unsupported);
+  EXPECT_EQ(status.error_code, UHDR_CODEC_INVALID_PARAM);
+  EXPECT_NE(std::string(status.detail).find("multiple different"), std::string::npos);
+  EXPECT_EQ(unsupported, nullptr);
+
+  const std::string extended_xml =
+      "<x:xmpmeta xmlns:x=\"adobe:ns:meta/\"><rdf:RDF "
+      "xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\" "
+      "xmlns:dc=\"http://purl.org/dc/elements/1.1/\"><rdf:Description rdf:about=\"\">"
+      "<dc:description>Linked synthetic note</dc:description>"
+      "</rdf:Description></rdf:RDF></x:xmpmeta>";
+  const std::string guid = computeMd5Guid(
+      reinterpret_cast<const uint8_t*>(extended_xml.data()), extended_xml.size());
+  const std::string linked_descriptive_xml =
+      "<x:xmpmeta xmlns:x=\"adobe:ns:meta/\"><rdf:RDF "
+      "xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\" "
+      "xmlns:dc=\"http://purl.org/dc/elements/1.1/\" "
+      "xmlns:xmpNote=\"http://ns.adobe.com/xmp/note/\"><rdf:Description rdf:about=\"\" "
+      "xmpNote:HasExtendedXMP=\"" +
+      guid + "\"><dc:title>Linked synthetic title</dc:title></rdf:Description>"
+             "</rdf:RDF></x:xmpmeta>";
+  const std::vector<uint8_t> linked_descriptive_payload =
+      makeXmpApp1Payload("http://ns.adobe.com/xap/1.0/", linked_descriptive_xml);
+  const std::vector<std::vector<uint8_t>> extension_payloads =
+      makeExtendedXmpApp1Payloads(extended_xml, guid);
+  std::vector<uhdr_xmp_block_t> linked_app1 = {
+      {gain_map_payload.data(), gain_map_payload.size()},
+      {linked_descriptive_payload.data(), linked_descriptive_payload.size()}};
+  for (const std::vector<uint8_t>& payload : extension_payloads) {
+    linked_app1.push_back({payload.data(), payload.size()});
+  }
+  XmpBlocksOwner linked(nullptr, &uhdr_xmp_blocks_destroy);
+  status = assembleXmpApp1(linked_app1.data(), linked_app1.size(), 100000, &linked);
+  ASSERT_EQ(status.error_code, UHDR_CODEC_OK) << status.detail;
+  const std::string linked_packet = getXmpBlocksPacket(linked.get());
+  EXPECT_NE(linked_packet.find("v:Version=\"1.0\""), std::string::npos);
+  EXPECT_NE(linked_packet.find("Linked synthetic title"), std::string::npos);
+  EXPECT_NE(linked_packet.find("Linked synthetic note"), std::string::npos);
+
+  auto makeJpegWithXmpPayloads = [&](const std::vector<uint8_t>& first,
+                                     const std::vector<uint8_t>& second) {
+    std::vector<uint8_t> jpeg = mSdrJpgData;
+    std::vector<JpegSegmentSpan> existing =
+        findApp1Segments(jpeg, "http://ns.adobe.com/xap/1.0/");
+    for (auto it = existing.rbegin(); it != existing.rend(); ++it) {
+      jpeg.erase(jpeg.begin() + static_cast<ptrdiff_t>(it->begin),
+                 jpeg.begin() + static_cast<ptrdiff_t>(it->end));
+    }
+    std::vector<uint8_t> segments;
+    auto append = [&segments](const std::vector<uint8_t>& payload) {
+      const size_t segment_length = payload.size() + 2;
+      segments.push_back(0xff);
+      segments.push_back(0xe1);
+      segments.push_back(static_cast<uint8_t>((segment_length >> 8) & 0xff));
+      segments.push_back(static_cast<uint8_t>(segment_length & 0xff));
+      segments.insert(segments.end(), payload.begin(), payload.end());
+    };
+    append(first);
+    append(second);
+    jpeg.insert(jpeg.begin() + 2, segments.begin(), segments.end());
+    return jpeg;
+  };
+
+  const std::vector<uint8_t> getter_jpeg = makeJpegWithXmpPayloads(gain_map_payload,
+                                                                    descriptive_payload);
+  JpegDecoderHelper getter;
+  status = getter.parseImage(getter_jpeg.data(), getter_jpeg.size(),
+                             /*primary_xmp=*/true);
+  ASSERT_EQ(status.error_code, UHDR_CODEC_OK) << status.detail;
+  uhdr_mem_block_t getter_block{getter.getXMPPtr(), getter.getXMPSize(), getter.getXMPSize()};
+  const std::string getter_packet = getXmpPacket(&getter_block);
+  EXPECT_NE(getter_packet.find("v:Version=\"1.0\""), std::string::npos);
+  EXPECT_NE(getter_packet.find("Synthetic profile title"), std::string::npos);
+
+  const std::vector<uint8_t> ambiguous_getter_jpeg =
+      makeJpegWithXmpPayloads(descriptive_payload, other_description_payload);
+  JpegDecoderHelper ambiguous_getter;
+  status = ambiguous_getter.parseImage(ambiguous_getter_jpeg.data(), ambiguous_getter_jpeg.size(),
+                                       /*primary_xmp=*/true);
+  EXPECT_NE(status.error_code, UHDR_CODEC_OK);
+  EXPECT_EQ(ambiguous_getter.getXMPSize(), 0u);
+
+  const std::vector<uint8_t> auxiliary_jpeg =
+      makeJpegWithXmpPayloads(gain_map_payload, other_gain_map_payload);
+  JpegDecoderHelper auxiliary_getter;
+  status = auxiliary_getter.parseImage(auxiliary_jpeg.data(), auxiliary_jpeg.size());
+  ASSERT_EQ(status.error_code, UHDR_CODEC_OK) << status.detail;
+  uhdr_mem_block_t auxiliary_block{auxiliary_getter.getXMPPtr(), auxiliary_getter.getXMPSize(),
+                                   auxiliary_getter.getXMPSize()};
+  const std::string auxiliary_packet = getXmpPacket(&auxiliary_block);
+  EXPECT_NE(auxiliary_packet.find("v:Version=\"1.0\""), std::string::npos);
+  EXPECT_EQ(auxiliary_packet.find("v:Version=\"2.0\""), std::string::npos);
+}
+
+TEST_F(UltraHdrApiTest, PublicJpegXmpExtendedRoundTripAndFailures) {
+  std::string ext_xml = makeLargeXmp(110000);
+  const std::string rdf_ns = "xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\"";
+  const size_t rdf_ns_pos = ext_xml.find(rdf_ns);
+  ASSERT_NE(rdf_ns_pos, std::string::npos);
+  ext_xml.insert(rdf_ns_pos + rdf_ns.size(), " xml:lang=\"fr\"");
+  const std::string guid =
+      computeMd5Guid(reinterpret_cast<const uint8_t*>(ext_xml.data()), ext_xml.size());
+  const std::string std_xml =
+      "<x:xmpmeta xmlns:x=\"adobe:ns:meta/\"><rdf:RDF "
+      "xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\" "
+      "xmlns:dc=\"http://purl.org/dc/elements/1.1/\" "
+      "xmlns:xmpNote=\"http://ns.adobe.com/xmp/note/\" xml:lang=\"en\">"
+      "<rdf:Description rdf:about=\"\" xmpNote:HasExtendedXMP=\"" +
+      guid +
+      "\"><dc:title>English standard title</dc:title></rdf:Description>"
+      "</rdf:RDF></x:xmpmeta>";
+  const std::vector<uint8_t> std_payload =
+      makeXmpApp1Payload("http://ns.adobe.com/xap/1.0/", std_xml);
+  const uhdr_xmp_block_t source_packet{ext_xml.data(), ext_xml.size()};
+  XmpBlocksOwner source_segments(nullptr, &uhdr_xmp_blocks_destroy);
+  uhdr_error_info_t status = emitXmpApp1(&source_packet, 250000, 0, &source_segments);
+  ASSERT_EQ(status.error_code, UHDR_CODEC_OK) << status.detail;
+  const std::vector<uhdr_xmp_block_t> source_blocks = getXmpBlocks(source_segments.get());
+  ASSERT_EQ(source_blocks.size(), 3u);
+
+  const std::vector<uint8_t> unrelated_payload = makeXmpApp1Payload("Exif", "ignored");
+  const uhdr_xmp_block_t reordered[] = {source_blocks[2],
+                                        {unrelated_payload.data(), unrelated_payload.size()},
+                                        {std_payload.data(), std_payload.size()},
+                                        source_blocks[1]};
+  XmpBlocksOwner assembled(nullptr, &uhdr_xmp_blocks_destroy);
+  const uhdr_error_info_t assemble_status =
+      assembleXmpApp1(reordered, sizeof(reordered) / sizeof(reordered[0]), 250000, &assembled);
+  ASSERT_EQ(assemble_status.error_code, UHDR_CODEC_OK) << assemble_status.detail;
+  const std::string merged_xml = getXmpBlocksPacket(assembled.get());
+  ASSERT_FALSE(merged_xml.empty());
+  EXPECT_NE(merged_xml.find("English standard title"), std::string::npos);
+  EXPECT_NE(merged_xml.find("<dc:Pad"), std::string::npos);
+  EXPECT_NE(merged_xml.find("xml:lang=\"en\""), std::string::npos);
+  EXPECT_NE(merged_xml.find("xml:lang=\"fr\""), std::string::npos);
+  EXPECT_NE(merged_xml.find("xmlns:dc=\"http://purl.org/dc/elements/1.1/\""), std::string::npos);
+
+  const uhdr_xmp_block_t logical_packet{merged_xml.data(), merged_xml.size()};
+  XmpBlocksOwner emitted(nullptr, &uhdr_xmp_blocks_destroy);
+  const uhdr_error_info_t emit_status = emitXmpApp1(&logical_packet, 250000, 0, &emitted);
+  ASSERT_EQ(emit_status.error_code, UHDR_CODEC_OK) << emit_status.detail;
+  const std::vector<uhdr_xmp_block_t> emitted_blocks = getXmpBlocks(emitted.get());
+  ASSERT_EQ(emitted_blocks.size(), 3u);
+
+  XmpBlocksOwner failed(nullptr, &uhdr_xmp_blocks_destroy);
+  status = assembleXmpApp1(emitted_blocks.data(), emitted_blocks.size(), 1024, &failed);
+  EXPECT_EQ(status.error_code, UHDR_CODEC_INVALID_PARAM);
+  EXPECT_NE(std::string(status.detail).find("size limit"), std::string::npos);
+  EXPECT_EQ(failed, nullptr);
+
+  XmpBlocksOwner round_trip(nullptr, &uhdr_xmp_blocks_destroy);
+  const uhdr_error_info_t round_trip_status =
+      assembleXmpApp1(emitted_blocks.data(), emitted_blocks.size(), 250000, &round_trip);
+  ASSERT_EQ(round_trip_status.error_code, UHDR_CODEC_OK) << round_trip_status.detail;
+  EXPECT_EQ(getXmpBlocksPacket(round_trip.get()), merged_xml);
+
+  const uhdr_xmp_block_t incomplete_blocks[] = {emitted_blocks[0], emitted_blocks[1]};
+  status = assembleXmpApp1(incomplete_blocks, 2, 120000, &failed);
+  EXPECT_EQ(status.error_code, UHDR_CODEC_INVALID_PARAM);
+  EXPECT_NE(std::string(status.detail).find("incomplete"), std::string::npos);
+  EXPECT_EQ(failed, nullptr);
+
+  std::vector<uint8_t> changed_chunk(
+      static_cast<const uint8_t*>(emitted_blocks[2].data),
+      static_cast<const uint8_t*>(emitted_blocks[2].data) + emitted_blocks[2].size);
+  changed_chunk.back() ^= 1;
+  uhdr_xmp_block_t bad_digest_blocks[] = {emitted_blocks[0], emitted_blocks[1], emitted_blocks[2]};
+  bad_digest_blocks[2].data = changed_chunk.data();
+  status = assembleXmpApp1(bad_digest_blocks, 3, 250000, &failed);
+  EXPECT_EQ(status.error_code, UHDR_CODEC_INVALID_PARAM);
+  EXPECT_NE(std::string(status.detail).find("MD5"), std::string::npos);
+  EXPECT_EQ(failed, nullptr);
+
+  const std::string invalid_rdf =
+      "<x:xmpmeta xmlns:x=\"adobe:ns:meta/\"><rdf:RDF "
+      "xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\"/>" +
+      std::string(70000, 'x') + "</x:xmpmeta>";
+  const uhdr_xmp_block_t invalid_packet{invalid_rdf.data(), invalid_rdf.size()};
+  XmpBlocksOwner invalid_segments(nullptr, &uhdr_xmp_blocks_destroy);
+  status = emitXmpApp1(&invalid_packet, 100000, 0, &invalid_segments);
+  EXPECT_EQ(status.error_code, UHDR_CODEC_INVALID_PARAM);
+  EXPECT_NE(std::string(status.detail).find("malformed"), std::string::npos);
+  EXPECT_EQ(invalid_segments, nullptr);
+
+  const std::string invalid_guid = computeMd5Guid(
+      reinterpret_cast<const uint8_t*>(invalid_rdf.data()), invalid_rdf.size());
+  const std::vector<uint8_t> invalid_standard_payload = makeXmpApp1Payload(
+      "http://ns.adobe.com/xap/1.0/", generateStandardXmpWithExtendedGuid(invalid_guid));
+  const std::vector<std::vector<uint8_t>> invalid_extension_payloads =
+      makeExtendedXmpApp1Payloads(invalid_rdf, invalid_guid);
+  std::vector<uhdr_xmp_block_t> invalid_blocks = {
+      {invalid_standard_payload.data(), invalid_standard_payload.size()}};
+  for (const auto& payload : invalid_extension_payloads) {
+    invalid_blocks.push_back({payload.data(), payload.size()});
+  }
+  status = assembleXmpApp1(invalid_blocks.data(), invalid_blocks.size(), 100000, &failed);
+  EXPECT_EQ(status.error_code, UHDR_CODEC_INVALID_PARAM);
+  EXPECT_NE(std::string(status.detail).find("strictly merge"), std::string::npos);
+  EXPECT_EQ(failed, nullptr);
+
+  uhdr_xmp_block_t unresolved_packet{std_xml.data(), std_xml.size()};
+  status = emitXmpApp1(&unresolved_packet, 1024, 0, &failed);
+  EXPECT_EQ(status.error_code, UHDR_CODEC_INVALID_PARAM);
+  EXPECT_NE(std::string(status.detail).find("assembled"), std::string::npos);
+  EXPECT_EQ(failed, nullptr);
+}
+
+TEST_F(UltraHdrApiTest, PublicJpegXmpAcceptsPaddedEmptyExtendedRdf) {
+  const std::string extended_xml =
+      "<x:xmpmeta xmlns:x=\"adobe:ns:meta/\"><rdf:RDF "
+      "xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\"/>" +
+      std::string(70000, ' ') + "</x:xmpmeta>";
+  const std::string guid = computeMd5Guid(
+      reinterpret_cast<const uint8_t*>(extended_xml.data()), extended_xml.size());
+  const std::vector<std::vector<uint8_t>> extension_payloads =
+      makeExtendedXmpApp1Payloads(extended_xml, guid);
+  ASSERT_EQ(extension_payloads.size(), 2u);
+
+  const std::string link_only_standard = generateStandardXmpWithExtendedGuid(guid);
+  const std::vector<uint8_t> link_payload =
+      makeXmpApp1Payload("http://ns.adobe.com/xap/1.0/", link_only_standard);
+  std::vector<uhdr_xmp_block_t> app1 = {{link_payload.data(), link_payload.size()}};
+  for (const auto& payload : extension_payloads) app1.push_back({payload.data(), payload.size()});
+
+  XmpBlocksOwner link_only_result(nullptr, &uhdr_xmp_blocks_destroy);
+  uhdr_error_info_t status = assembleXmpApp1(app1.data(), app1.size(), 100000, &link_only_result);
+  ASSERT_EQ(status.error_code, UHDR_CODEC_OK) << status.detail;
+  EXPECT_EQ(getXmpBlocksPacket(link_only_result.get()), extended_xml);
+
+  const std::string standard_with_user_property =
+      "<x:xmpmeta xmlns:x=\"adobe:ns:meta/\"><rdf:RDF "
+      "xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\"><rdf:Description "
+      "rdf:about=\"\" xmlns:xmpNote=\"http://ns.adobe.com/xmp/note/\" "
+      "xmlns:dc=\"http://purl.org/dc/elements/1.1/\" xmpNote:HasExtendedXMP=\"" +
+      guid + "\"><dc:title>Keep from Standard</dc:title></rdf:Description>"
+            "</rdf:RDF></x:xmpmeta>";
+  const std::vector<uint8_t> property_link_payload =
+      makeXmpApp1Payload("http://ns.adobe.com/xap/1.0/", standard_with_user_property);
+  app1[0] = {property_link_payload.data(), property_link_payload.size()};
+
+  XmpBlocksOwner merged_result(nullptr, &uhdr_xmp_blocks_destroy);
+  status = assembleXmpApp1(app1.data(), app1.size(), 100000, &merged_result);
+  ASSERT_EQ(status.error_code, UHDR_CODEC_OK) << status.detail;
+  const std::string merged = getXmpBlocksPacket(merged_result.get());
+  EXPECT_NE(merged.find("Keep from Standard"), std::string::npos);
+  EXPECT_NE(merged.find("dc:title"), std::string::npos);
+}
+
+TEST_F(UltraHdrApiTest, PublicJpegXmpRejectsNestedExtendedLink) {
+  const std::string nested_guid = "0123456789ABCDEF0123456789ABCDEF";
+  const std::string extended_xml =
+      "<x:xmpmeta xmlns:x=\"adobe:ns:meta/\"><rdf:RDF "
+      "xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\"><rdf:Description "
+      "rdf:about=\"\" xmlns:xmpNote=\"http://ns.adobe.com/xmp/note/\" "
+      "xmpNote:HasExtendedXMP=\"" +
+      nested_guid + "\"/></rdf:RDF></x:xmpmeta>";
+  const std::string outer_guid = computeMd5Guid(
+      reinterpret_cast<const uint8_t*>(extended_xml.data()), extended_xml.size());
+  const std::string standard_xml = generateStandardXmpWithExtendedGuid(outer_guid);
+  const std::vector<uint8_t> standard_payload =
+      makeXmpApp1Payload("http://ns.adobe.com/xap/1.0/", standard_xml);
+  const std::vector<std::vector<uint8_t>> extension_payloads =
+      makeExtendedXmpApp1Payloads(extended_xml, outer_guid);
+  std::vector<uhdr_xmp_block_t> app1 = {{standard_payload.data(), standard_payload.size()}};
+  for (const auto& payload : extension_payloads) app1.push_back({payload.data(), payload.size()});
+
+  XmpBlocksOwner failed(nullptr, &uhdr_xmp_blocks_destroy);
+  const uhdr_error_info_t status =
+      assembleXmpApp1(app1.data(), app1.size(), 100000, &failed);
+  EXPECT_EQ(status.error_code, UHDR_CODEC_INVALID_PARAM);
+  EXPECT_NE(std::string(status.detail).find("strictly merge"), std::string::npos);
+  EXPECT_EQ(failed, nullptr);
 }
 
 TEST_F(UltraHdrApiTest, StripGainMapPreservesSharedDescriptionAndExtendedXmp) {
@@ -2036,7 +2550,7 @@ TEST_F(UltraHdrApiTest, StripGainMapPreservesSharedDescriptionAndExtendedXmp) {
   ASSERT_TRUE(reverseExtendedXmpSegments(&reordered_input));
   uhdr_compressed_image_t reordered_stream{reordered_input.data(), reordered_input.size(),
                                            reordered_input.size(), UHDR_CG_UNSPECIFIED,
-                                           UHDR_CT_UNSPECIFIED, UHDR_CR_UNSPECIFIED};
+                                           UHDR_CT_UNSPECIFIED,    UHDR_CR_UNSPECIFIED};
   std::vector<uint8_t> stripped_buf(reordered_input.size());
   uhdr_mem_block_t stripped_block{stripped_buf.data(), 0, stripped_buf.size()};
   ASSERT_EQ(uhdr_strip_gain_map(&reordered_stream, &stripped_block).error_code, UHDR_CODEC_OK);
@@ -2308,14 +2822,15 @@ TEST_F(UltraHdrApiTest, SplitStandardAndExtendedXmpPreservesBothOnProbeAndApi4Re
       "xmpNote:HasExtendedXMP=\"" +
       ext_guid + "\"/></rdf:RDF></x:xmpmeta>";
 
-  // Encode a normal Ultra HDR JPEG with std_xmp, then insert the linked Extended XMP segment.
-  uhdr_mem_block_t std_xmp_block{const_cast<char*>(std_xmp.data()), std_xmp.size(),
-                                 std_xmp.size()};
+  // Encode a normal Ultra HDR JPEG, then insert the linked standard and Extended XMP segments.
   EncoderPtr enc = makeEncoder();
   ASSERT_NE(enc, nullptr);
   uhdr_gainmap_metadata_t metadata = makeTestGainmapMetadata();
+  const std::string seed_xmp = makeSmallOrdinaryXmp();
+  uhdr_mem_block_t seed_xmp_block{const_cast<char*>(seed_xmp.data()), seed_xmp.size(),
+                                  seed_xmp.size()};
   ASSERT_EQ(configureJpegGainmapEncoder(enc.get(), &mSdrCompressed, &mSdrCompressed, &metadata,
-                                        &std_xmp_block)
+                                        &seed_xmp_block)
                 .error_code,
             UHDR_CODEC_OK);
   ASSERT_EQ(uhdr_encode(enc.get()).error_code, UHDR_CODEC_OK);
@@ -2568,14 +3083,15 @@ TEST_F(UltraHdrApiTest, ElementFormExtendedXmpLinkSelectsCorrectExtensionOverUnr
 TEST_F(UltraHdrApiTest, TinyInputWithHugeDeclaredExtendedXmpLengthDoesNotOverAllocate) {
   const std::string guid = "0123456789ABCDEF0123456789ABCDEF";
   const std::string std_xmp = generateStandardXmpWithExtendedGuid(guid);
-  uhdr_mem_block_t std_xmp_block{const_cast<char*>(std_xmp.data()), std_xmp.size(),
-                                 std_xmp.size()};
 
   EncoderPtr enc = makeEncoder();
   ASSERT_NE(enc, nullptr);
   uhdr_gainmap_metadata_t metadata = makeTestGainmapMetadata();
+  const std::string seed_xmp = makeSmallOrdinaryXmp();
+  uhdr_mem_block_t seed_xmp_block{const_cast<char*>(seed_xmp.data()), seed_xmp.size(),
+                                  seed_xmp.size()};
   ASSERT_EQ(configureJpegGainmapEncoder(enc.get(), &mSdrCompressed, &mSdrCompressed, &metadata,
-                                        &std_xmp_block)
+                                        &seed_xmp_block)
                 .error_code,
             UHDR_CODEC_OK);
   ASSERT_EQ(uhdr_encode(enc.get()).error_code, UHDR_CODEC_OK);

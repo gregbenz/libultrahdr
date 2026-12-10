@@ -15,6 +15,7 @@
 #include <cmath>
 #include <cstring>
 #include <limits>
+#include <utility>
 
 #include "ultrahdr/ultrahdrcommon.h"
 #include "ultrahdr/jpegrutils.h"
@@ -142,92 +143,30 @@ static void jpeg_extract_marker_payload(const j_decompress_ptr cinfo, const uint
   }
 }
 
-static void jpeg_extract_extended_xmp(const j_decompress_ptr cinfo,
+static std::vector<uhdr_xmp_block_t> jpeg_app1_payloads(const j_decompress_ptr cinfo) {
+  std::vector<uhdr_xmp_block_t> payloads;
+  for (auto* marker = cinfo->marker_list; marker; marker = marker->next) {
+    if (marker->marker == kAPP1Marker && marker->data_length > 0)
+      payloads.push_back({marker->data, marker->data_length});
+  }
+  return payloads;
+}
+
+static bool jpeg_extract_extended_xmp(const j_decompress_ptr cinfo,
                                       const std::string& expected_guid,
-                                      std::vector<JOCTET>& destination) {
-  if (expected_guid.size() != 32) {
-    return;
+                                      std::string& destination) {
+  auto extension_payloads = jpeg_app1_payloads(cinfo);
+  const size_t max_possible_len = static_cast<const jpeg_source_mgr_impl*>(cinfo->src)->mBufferLength;
+  std::string packet;
+  std::vector<ExtendedXmpChunkInfo> chunks;
+  std::string error;
+  if (!assembleExtendedXmpPacket(expected_guid, extension_payloads.data(),
+                                 extension_payloads.size(), max_possible_len, &packet, &chunks,
+                                 &error)) {
+    return false;
   }
-  const uint8_t kExtNamespace[] = "http://ns.adobe.com/xmp/extension/\0";
-  const size_t kExtNamespaceLen = 35;
-  const size_t kHeaderLen = kExtNamespaceLen + 32 + 4 + 4;  // 75 bytes
-
-  struct ExtXmpChunk {
-    uint32_t offset;
-    const JOCTET* data;
-    size_t size;
-  };
-
-  uint32_t total_length = 0;
-  size_t covered_size = 0;
-  std::vector<ExtXmpChunk> chunks;
-  const size_t max_possible_len =
-      cinfo->src != nullptr ? static_cast<const jpeg_source_mgr_impl*>(cinfo->src)->mBufferLength
-                            : 0;
-
-  for (jpeg_marker_struct* marker = cinfo->marker_list; marker; marker = marker->next) {
-    if (marker->marker == kAPP1Marker && marker->data_length > kHeaderLen &&
-        !memcmp(marker->data, kExtNamespace, kExtNamespaceLen)) {
-      const char* guid_ptr = reinterpret_cast<const char*>(marker->data + kExtNamespaceLen);
-      if (memcmp(guid_ptr, expected_guid.data(), 32) != 0) {
-        continue;
-      }
-
-      uint32_t total_len_be = 0;
-      memcpy(&total_len_be, marker->data + kExtNamespaceLen + 32, 4);
-      uint32_t seg_total_len = EndianSwap32(total_len_be);
-
-      uint32_t offset_be = 0;
-      memcpy(&offset_be, marker->data + kExtNamespaceLen + 36, 4);
-      uint32_t seg_offset = EndianSwap32(offset_be);
-
-      const size_t chunk_data_len = marker->data_length - kHeaderLen;
-      if (seg_total_len == 0 || seg_total_len > max_possible_len || chunk_data_len == 0 ||
-          seg_offset > seg_total_len || chunk_data_len > seg_total_len - seg_offset ||
-          chunk_data_len > max_possible_len - covered_size) {
-        return;
-      }
-
-      if (total_length == 0) {
-        total_length = seg_total_len;
-      } else if (seg_total_len != total_length) {
-        return;
-      }
-
-      if (chunk_data_len > total_length - covered_size) {
-        return;
-      }
-      covered_size += chunk_data_len;
-      chunks.push_back({seg_offset, marker->data + kHeaderLen, chunk_data_len});
-    }
-  }
-
-  if (total_length == 0 || covered_size != total_length || chunks.empty()) {
-    return;
-  }
-
-  std::sort(chunks.begin(), chunks.end(),
-            [](const ExtXmpChunk& a, const ExtXmpChunk& b) { return a.offset < b.offset; });
-
-  size_t next_offset = 0;
-  for (const ExtXmpChunk& chunk : chunks) {
-    if (chunk.offset != next_offset) {
-      return;
-    }
-    next_offset += chunk.size;
-  }
-  if (next_offset != total_length) {
-    return;
-  }
-
-  std::vector<JOCTET> reassembled(total_length);
-  for (const ExtXmpChunk& chunk : chunks) {
-    memcpy(reassembled.data() + chunk.offset, chunk.data, chunk.size);
-  }
-  if (computeMd5Guid(reassembled.data(), reassembled.size()) != expected_guid) {
-    return;
-  }
-  destination = std::move(reassembled);
+  destination = std::move(packet);
+  return true;
 }
 
 // Locate the selected payload in the original JPEG stream. The saved-marker list is incomplete
@@ -265,7 +204,6 @@ static long find_marker_payload_offset(const uint8_t* image, size_t length, uint
   }
   return -1;
 }
-
 // Photoshop may write separate standard APP1 packets for gain-map structure and user metadata.
 static bool collectPrimaryXmpPair(j_decompress_ptr cinfo, std::vector<JOCTET>& destination) {
   std::string_view packets[2];
@@ -281,26 +219,12 @@ static bool collectPrimaryXmpPair(j_decompress_ptr cinfo, std::vector<JOCTET>& d
   }
   if (count < 2) return true;
 
-  std::string xml[2];
-  for (size_t i = 0; i < count; ++i) {
-    xml[i] = std::string(packets[i]);
-    std::string guid;
-    if (!getExtendedXmpGuidFromXmp(xml[i], &guid)) return false;
-    if (!guid.empty()) {
-      std::vector<JOCTET> extension;
-      jpeg_extract_extended_xmp(cinfo, guid, extension);
-      std::string resolved;
-      if (extension.empty() ||
-          !resolveLinkedPrimaryXmp(xml[i], std::string(extension.begin(), extension.end()),
-                                   &resolved)) {
-        return false;
-      }
-      if (!getExtendedXmpGuidFromXmp(resolved, &guid) || !guid.empty()) return false;
-      xml[i] = std::move(resolved);
-    }
-  }
-  std::string merged;
-  if (!mergePrimaryXmpPair(xml[0], xml[1], &merged)) return false;
+  auto payloads = jpeg_app1_payloads(cinfo);
+  const size_t limit = static_cast<const jpeg_source_mgr_impl*>(cinfo->src)->mBufferLength;
+  std::string merged, error;
+  // Preserve the decoder's handling of unreferenced extension markers.
+  if (!assemblePrimaryXmpPair(packets[0], packets[1], payloads.data(), payloads.size(),
+                              /*saw_extended=*/false, limit, &merged, &error)) return false;
   destination.assign(std::begin(kXmpNameSpace), std::end(kXmpNameSpace));
   destination.insert(destination.end(), merged.begin(), merged.end());
   return true;
@@ -426,6 +350,7 @@ uhdr_error_info_t JpegDecoderHelper::decode(const void* image, size_t length, de
 
     if (mode == PARSE_PRIMARY && !mXMPBuffer.empty() &&
         !collectPrimaryXmpPair(&cinfo, mXMPBuffer)) {
+      mXMPBuffer.clear();
       jpeg_destroy_decompress(&cinfo);
       status.error_code = UHDR_CODEC_INVALID_PARAM;
       status.has_detail = 1;
@@ -444,24 +369,18 @@ uhdr_error_info_t JpegDecoderHelper::decode(const void* image, size_t length, de
         std::string expected_guid;
         getExtendedXmpGuidFromXmp(std_xmp, &expected_guid);
         if (!expected_guid.empty()) {
-          std::vector<JOCTET> extXmpBuffer;
-          jpeg_extract_extended_xmp(&cinfo, expected_guid, extXmpBuffer);
-          if (!extXmpBuffer.empty()) {
-            std::string ext_xmp(reinterpret_cast<const char*>(extXmpBuffer.data()),
-                                extXmpBuffer.size());
+          std::string ext_xmp;
+          if (jpeg_extract_extended_xmp(&cinfo, expected_guid, ext_xmp)) {
             std::string merged_xmp;
             if (mergeStandardAndExtendedXmp(std_xmp, ext_xmp, &merged_xmp)) {
               mXMPBuffer.assign(
                   reinterpret_cast<const JOCTET*>(merged_xmp.data()),
                   reinterpret_cast<const JOCTET*>(merged_xmp.data()) + merged_xmp.size());
-            } else {
-              mXMPBuffer = std::move(extXmpBuffer);
             }
           }
         }
       }
     }
-
     if (cinfo.image_width < 1 || cinfo.image_height < 1) {
       status.error_code = UHDR_CODEC_ERROR;
       status.has_detail = 1;
