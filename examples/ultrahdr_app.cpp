@@ -777,12 +777,10 @@ bool UltraHdrAppInput::encode() {
         RET_IF_ERR(uhdr_enc_set_output_format(handle, UHDR_CODEC_HEIF))
       } else if (ext == "avif") {
         RET_IF_ERR(uhdr_enc_set_output_format(handle, UHDR_CODEC_AVIF))
+      } else if (ext == "jxl") {
+        RET_IF_ERR(uhdr_enc_set_output_format(handle, UHDR_CODEC_JXL))
       } else if (ext == "jpg" || ext == "jpeg") {
         RET_IF_ERR(uhdr_enc_set_output_format(handle, UHDR_CODEC_JPG))
-      } else if (ext == "jxl") {
-        std::cerr << "JPEG XL encoding is not supported" << std::endl;
-        uhdr_release_encoder(handle);
-        return false;
       }
     }
   }
@@ -1531,7 +1529,7 @@ static void usage(const char* name) {
           "    -z    output filename, optional. \n"
           "          in encoding mode, default output filename 'out.jpeg'. \n"
           "          (target container format is auto-detected from file extension: \n"
-          "           .jpg / .jpeg -> JPEG, .heic / .heif -> HEIC, .avif -> AVIF) \n"
+          "           .jpg / .jpeg -> JPEG, .heic / .heif -> HEIC, .avif -> AVIF, .jxl -> JPEG XL) \n"
           "          in decoding mode, default output filename 'outrgb.raw'. \n");
   fprintf(
       stderr,

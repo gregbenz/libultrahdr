@@ -161,6 +161,7 @@ typedef enum uhdr_codec {
   UHDR_CODEC_JPG,  /**< Compress {Hdr, Sdr rendition} to an {Sdr rendition + Gain Map} using jpeg */
   UHDR_CODEC_HEIF, /**< Compress {Hdr, Sdr rendition} to an {Sdr rendition + Gain Map} using heif */
   UHDR_CODEC_AVIF, /**< Compress {Hdr, Sdr rendition} to an {Sdr rendition + Gain Map} using avif */
+  UHDR_CODEC_JXL = 3, /**< Compress {Hdr, Sdr rendition} to an {Sdr rendition + Gain Map} using JPEG XL */
 } uhdr_codec_t;    /**< alias for enum uhdr_codec */
 
 /*!\brief Image identifiers in gain map technology */
@@ -494,7 +495,9 @@ UHDR_EXTERN uhdr_error_info_t uhdr_enc_set_preset(uhdr_codec_private_t* enc,
  * \param[in]  enc  encoder instance.
  * \param[in]  media_type  output image compression format. #UHDR_CODEC_JPG is always supported.
  *                         #UHDR_CODEC_HEIF and #UHDR_CODEC_AVIF are supported when the library is
- *                         built with UHDR_ENABLE_HEIF.
+ *                         built with UHDR_ENABLE_HEIF. #UHDR_CODEC_JXL is supported when the
+ *                         library is built with UHDR_ENABLE_JXL and requires raw HDR and SDR
+ *                         intents, with the SDR intent in #UHDR_IMG_FMT_32bppRGBA8888.
  *
  * \return uhdr_error_info_t #UHDR_CODEC_OK if operation succeeds,
  *                           #UHDR_CODEC_INVALID_PARAM if enc is not a valid encoder instance,
@@ -556,6 +559,17 @@ UHDR_EXTERN uhdr_error_info_t uhdr_enc_set_output_format(uhdr_codec_private_t* e
  * In this mode, gain map computation is bypassed and the input images are combined directly.
  * HEIF and AVIF output currently support raw-intent API-0 and API-1 only. API-2, API-3, and API-4
  * return #UHDR_CODEC_UNSUPPORTED_FEATURE for those output formats.
+ *
+ * JPEG XL output is available when the library is built with UHDR_ENABLE_JXL. It requires both a
+ * raw HDR intent and a raw SDR intent; the SDR intent must use #UHDR_IMG_FMT_32bppRGBA8888. HDR
+ * input may use P010, RGBA1010102, or RGBA half-float. Compressed intents, SDR YUV input, and
+ * tone-mapped API-0 input are not supported. The encoded SDR base and gain map use 8-bit samples.
+ * Straight alpha is preserved on the SDR base. Gain-map calculation uses unassociated RGB without
+ * alpha weighting, and the paired renditions are expected to have matching coverage. EXIF with
+ * non-identity orientation is unsupported. The existing preset controls gain-map calculation;
+ * libjxl uses its default encoder effort. Setting quality to 100 for both #UHDR_BASE_IMG and
+ * #UHDR_GAIN_MAP_IMG makes both JPEG XL codestreams lossless; this does not guarantee a lossless
+ * HDR reconstruction, since the gain map is generated from the supplied renditions.
  *
  * It is possible to create a uhdr image solely from Hdr intent. In this case, the usage shall look
  * like this:

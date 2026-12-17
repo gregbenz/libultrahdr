@@ -13,7 +13,7 @@
 - libultrahdr uses JPEG compression format to store SDR images and gainmap quotients.
   So, libjpeg or any other JPEG codec that is ABI and API compatible with libjpeg is required for JPEG support.
 - libultrahdr supports ISO 21496-1 gain map encoding and decoding in HEIF and AVIF containers via [libheif](https://github.com/strukturag/libheif).
-- Optional JPEG XL gain-map decoding requires system `libjxl` and `libjxl_threads` packages with container/box decoding, gain-map bundle, and resizable parallel runner APIs. It is disabled by default.
+- Optional JPEG XL gain-map encoding and decoding require system `libjxl` and `libjxl_threads` packages, discoverable through `pkg-config`, with encoder/decoder container and box APIs, gain-map bundle read/write APIs, and the resizable parallel runner. This support is disabled by default.
 
 The library offers a way to skip installing dependencies manually by passing `UHDR_BUILD_DEPS=1`
 at configure time. That is, `cmake -DUHDR_BUILD_DEPS=1` will clone [libjpeg-turbo](https://github.com/libjpeg-turbo/libjpeg-turbo.git)
@@ -66,7 +66,7 @@ Following is a list of available options:
 | `UHDR_ENABLE_WERROR` | OFF | Enable -Werror when building. |
 | `UHDR_ENABLE_SMPTE2094_50` | OFF | Build with SMPTE 2094-50 dynamic metadata support. |
 | `UHDR_ENABLE_HEIF` | ON | Build with HEIF and AVIF container support via `libheif`. <ul><li> If `UHDR_BUILD_DEPS` is **OFF**, CMake looks for a system `libheif` that provides ISO 21496-1 gain map APIs. If system `libheif` lacks the gain map APIs or is missing, HEIF support is gracefully disabled with a warning. </li><li> If `UHDR_BUILD_DEPS` is **ON**, CMake automatically clones bundled `libheif` with the ISO 21496-1 patch and builds it statically. </li></ul> |
-| `UHDR_ENABLE_JXL` | OFF | Enable JPEG XL gain-map probing and decoding. Requires system `libjxl` and `libjxl_threads` packages discoverable through `pkg-config` with the container/box decoder, `JxlGainMapReadBundle`, and resizable parallel runner APIs. This option does not enable JPEG XL encoding. |
+| `UHDR_ENABLE_JXL` | OFF | Enable JPEG XL gain-map encoding, probing, and decoding. Requires system `libjxl` and `libjxl_threads` packages through `pkg-config`, with encoder/decoder container and box APIs, gain-map bundle read/write APIs, and the resizable parallel runner. |
 | `UHDR_MAX_DIMENSION` | 8192 | Maximum dimension supported by the library. The library defaults to handling images upto resolution 8192x8192. For different resolution needs use this option. For example, `-DUHDR_MAX_DIMENSION=4096`. |
 | `UHDR_WRITE_XMP` | OFF | Enable writing gainmap metadata in XMP packet. <ul><li> Current implementation of XMP format supports writing only single channel gainmap metadata. To support encoding multi channel gainmap metadata, XMP format encoding is disabled by default. If enabled, metadata of all channels of gainmap image is merged into one and signalled. </li></ul> |
 | `UHDR_WRITE_ISO` | ON | Enable writing gainmap metadata in ISO 21496-1 format. |
@@ -164,7 +164,7 @@ If plugins are located in a custom directory, set the `LIBHEIF_PLUGIN_DIRECTORY`
 
 ### Experimental JPEG XL gain maps
 
-JPEG XL is off by default. This build supports decoding only. CMake checks for the box decoder, `JxlGainMapReadBundle` and the resizable parallel runner. The tests also need the encoder and gain-map writer to generate their inputs.
+JPEG XL is off by default. CMake checks for the libjxl encoder and decoder, box handling, gain-map bundle read and write functions, and the resizable parallel runner.
 
 With `UHDR_ENABLE_JXL=ON`, CMake looks for installed `libjxl` and `libjxl_threads` through `pkg-config`, even when `UHDR_BUILD_DEPS` is on. Some packages include the gain-map headers but lack the corresponding library symbols. If you already have compatible packages, skip the helper below.
 
@@ -195,7 +195,22 @@ build-jxl/ultrahdr_app -m 1 -j build-jxl/sample.jxl -o 3 -O 3 -z build-jxl/sdr.r
 build-jxl/ultrahdr_app -m 1 -j build-jxl/sample.jxl -o 0 -O 4 -z build-jxl/linear.raw
 ```
 
-For MSVC builds with JPEG XL enabled, CMake applies `/EHc-` only to the decoder helper source so exceptions from libjxl's C-linkage thread-startup call can unwind into partial-pool cleanup. This does not enable exceptions in a no-exceptions build, which keeps the serial decode path. MSVC may print D9025 because `/EHc-` overrides `/EHsc`; the notice is intentional and is not suppressed.
+The encoder accepts images of at least 8×8 pixels. Repeat the tiny decoded buffers to make an 8×8 pair. The CLI selects JPEG XL from the output extension. This example generates a new map and checks that the SDR pixels survive lossless base encoding.
+
+```sh
+for image in linear sdr; do
+  for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16; do
+    cat "build-jxl/$image.raw"
+  done > "build-jxl/$image-8.raw"
+done
+build-jxl/ultrahdr_app -m 0 -p build-jxl/linear-8.raw -y build-jxl/sdr-8.raw -w 8 -h 8 -a 4 -b 3 -C 0 -c 0 -t 0 -s 1 -q 100 -Q 100 -z build-jxl/encoded.jxl
+build-jxl/ultrahdr_app -m 1 -j build-jxl/encoded.jxl -o 3 -O 3 -z build-jxl/decoded.raw
+cmp build-jxl/sdr-8.raw build-jxl/decoded.raw
+```
+
+Supply full-range sRGB RGBA8888 for SDR and P010, RGBA1010102 or linear half-float RGBA for HDR. Both inputs must cover the same image. The 8-bit SDR base keeps straight alpha. Gain-map calculation uses unassociated RGB without alpha weighting. Quality 100 preserves each codestream's input samples, but map generation and quantization can change the reconstructed HDR values. The preset affects gain-map generation. The encoder uses libjxl's default effort. Compressed inputs, SDR YUV, HDR-only encoding and non-identity EXIF orientation are unsupported.
+
+MSVC builds apply `/EHc-` to both JPEG XL helper files so that exceptions from libjxl's C-linkage thread startup can unwind through cleanup. MSVC may report D9025 for this override of `/EHsc`. Builds without exceptions use libjxl without a parallel runner.
 
 The decoder accepts static SDR-base containers with unsigned integer primary and gain-map samples from 8 through 16 bits. Supported structured profiles use D65 sRGB, Display P3, or BT.2020 primaries; base transfer functions may be sRGB, BT.709, or linear. Straight integer primary alpha is preserved, including when its bit depth differs from the color channels. Custom ICC encodings, HDR-base bundles, animation, and GPU decoding return an unsupported-feature error. Reconstructed linear values are clipped to the library's bounded HDR output range.
 

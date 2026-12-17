@@ -12,8 +12,10 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <exception>
 #include <limits>
 #include <memory>
+#include <new>
 #include <utility>
 
 #include "ultrahdr_api.h"
@@ -35,6 +37,7 @@
 
 #ifdef UHDR_ENABLE_JXL
 #include "ultrahdr/jxldecoderhelper.h"
+#include "ultrahdr/jxlencoderhelper.h"
 #endif
 
 #include "image_io/base/data_segment_data_source.h"
@@ -626,6 +629,12 @@ bool isJxlInput(const void* data, size_t size) {
 }
 
 #ifdef UHDR_ENABLE_JXL
+constexpr uint64_t kMaxJxlPixels = uint64_t{64} * 1024 * 1024;
+
+bool isJxlPixelCountSupported(uint32_t width, uint32_t height) {
+  return width != 0 && height != 0 && static_cast<uint64_t>(width) <= kMaxJxlPixels / height;
+}
+
 bool inspect_jxl_gainmap(const void* data, size_t size) {
   uhdr_compressed_image_t image{};
   image.data = const_cast<void*>(data);
@@ -637,6 +646,76 @@ bool inspect_jxl_gainmap(const void* data, size_t size) {
 
   ultrahdr::JxlGainMapInfo info;
   return ultrahdr::getJxlGainMapInfo(&image, &info).error_code == UHDR_CODEC_OK;
+}
+
+uhdr_error_info_t encode_jxl_from_raw_pair(uhdr_encoder_private* handle,
+                                           const uhdr_mem_block_t* exif) {
+  auto encode = [&]() -> uhdr_error_info_t {
+    if (!handle->m_effects.empty()) {
+      uhdr_error_info_t effect_status = ultrahdr::apply_effects(handle);
+      if (effect_status.error_code != UHDR_CODEC_OK) return effect_status;
+    }
+
+    auto& hdr_image = handle->m_raw_images.find(UHDR_HDR_IMG)->second;
+    auto& sdr_image = handle->m_raw_images.find(UHDR_SDR_IMG)->second;
+
+    ultrahdr::UltraHdr gainmap_generator(
+        nullptr, handle->m_gainmap_scale_factor, handle->m_quality.find(UHDR_GAIN_MAP_IMG)->second,
+        handle->m_use_multi_channel_gainmap, handle->m_gamma, handle->m_enc_preset,
+        handle->m_min_content_boost, handle->m_max_content_boost,
+        handle->m_target_disp_max_brightness);
+    ultrahdr::uhdr_gainmap_metadata_ext_t metadata(ultrahdr::kJpegrVersion);
+    std::unique_ptr<ultrahdr::uhdr_raw_image_ext_t> gain_map;
+
+    uhdr_error_info_t status = gainmap_generator.generateGainMap(sdr_image.get(), hdr_image.get(),
+                                                                 &metadata, gain_map, false);
+    if (status.error_code != UHDR_CODEC_OK) return status;
+    if (gain_map == nullptr) {
+      status.error_code = UHDR_CODEC_UNKNOWN_ERROR;
+      status.has_detail = 1;
+      snprintf(status.detail, sizeof status.detail,
+               "gain map generation succeeded without producing an image");
+      return status;
+    }
+
+    ultrahdr::uhdr_owned_buffer_t output;
+    status = ultrahdr::encodeJxlUltraHdrToOwnedBuffer(
+        sdr_image.get(), gain_map.get(), &metadata, hdr_image->cg, hdr_image->ct,
+        handle->m_quality.find(UHDR_BASE_IMG)->second,
+        handle->m_quality.find(UHDR_GAIN_MAP_IMG)->second, exif, &output);
+    if (status.error_code == UHDR_CODEC_OK) {
+      handle->m_compressed_output_buffer = std::make_unique<ultrahdr::uhdr_compressed_image_ext_t>(
+          UHDR_CG_UNSPECIFIED, UHDR_CT_UNSPECIFIED, UHDR_CR_UNSPECIFIED, std::move(output));
+    }
+    return status;
+  };
+
+#if defined(__cpp_exceptions) || defined(__EXCEPTIONS) || defined(_CPPUNWIND)
+  try {
+    return encode();
+  } catch (const std::bad_alloc&) {
+    uhdr_error_info_t status = g_no_error;
+    status.error_code = UHDR_CODEC_MEM_ERROR;
+    status.has_detail = 1;
+    snprintf(status.detail, sizeof status.detail, "JPEG XL encoding allocation failed");
+    return status;
+  } catch (const std::exception&) {
+    uhdr_error_info_t status = g_no_error;
+    status.error_code = UHDR_CODEC_ERROR;
+    status.has_detail = 1;
+    snprintf(status.detail, sizeof status.detail, "JPEG XL encoding failed with a C++ exception");
+    return status;
+  } catch (...) {
+    uhdr_error_info_t status = g_no_error;
+    status.error_code = UHDR_CODEC_ERROR;
+    status.has_detail = 1;
+    snprintf(status.detail, sizeof status.detail,
+             "JPEG XL encoding failed with an unknown exception");
+    return status;
+  }
+#else
+  return encode();
+#endif
 }
 #endif
 
@@ -1539,24 +1618,32 @@ uhdr_error_info_t uhdr_enc_set_output_format(uhdr_codec_private_t* enc, uhdr_cod
     status.has_detail = 1;
     snprintf(status.detail, sizeof status.detail, "received nullptr for uhdr codec instance");
   }
-#ifdef UHDR_ENABLE_HEIF
-  else if (media_type != UHDR_CODEC_JPG && media_type != UHDR_CODEC_AVIF &&
-           media_type != UHDR_CODEC_HEIF) {
+#ifndef UHDR_ENABLE_JXL
+  else if (media_type == UHDR_CODEC_JXL) {
     status.error_code = UHDR_CODEC_UNSUPPORTED_FEATURE;
     status.has_detail = 1;
     snprintf(status.detail, sizeof status.detail,
-             "invalid output format %d, expects one of {UHDR_CODEC_JPG, UHDR_CODEC_AVIF, "
-             "UHDR_CODEC_HEIF}",
-             media_type);
-  }
-#else
-  else if (media_type != UHDR_CODEC_JPG) {
-    status.error_code = UHDR_CODEC_UNSUPPORTED_FEATURE;
-    status.has_detail = 1;
-    snprintf(status.detail, sizeof status.detail,
-             "invalid output format %d, expects {UHDR_CODEC_JPG}", media_type);
+             "JPEG XL encoding is disabled; rebuild with UHDR_ENABLE_JXL");
   }
 #endif
+#ifdef UHDR_ENABLE_HEIF
+  else if (media_type != UHDR_CODEC_JPG && media_type != UHDR_CODEC_AVIF &&
+           media_type != UHDR_CODEC_HEIF && media_type != UHDR_CODEC_JXL) {
+#else
+  else if (media_type != UHDR_CODEC_JPG && media_type != UHDR_CODEC_JXL) {
+#endif
+    status.error_code = UHDR_CODEC_UNSUPPORTED_FEATURE;
+    status.has_detail = 1;
+    snprintf(status.detail, sizeof status.detail,
+             "invalid output format %d, expects {UHDR_CODEC_JPG"
+#ifdef UHDR_ENABLE_HEIF
+             ", UHDR_CODEC_AVIF, UHDR_CODEC_HEIF"
+#endif
+#ifdef UHDR_ENABLE_JXL
+             ", UHDR_CODEC_JXL"
+#endif
+             "}", media_type);
+  }
   if (status.error_code != UHDR_CODEC_OK) return status;
 
   uhdr_encoder_private* handle = dynamic_cast<uhdr_encoder_private*>(enc);
@@ -1592,6 +1679,76 @@ uhdr_error_info_t uhdr_encode(uhdr_codec_private_t* enc) {
   handle->m_sailed = true;
 
   uhdr_error_info_t& status = handle->m_encode_call_status;
+
+#ifdef UHDR_ENABLE_JXL
+  if (handle->m_output_format == UHDR_CODEC_JXL) {
+    if (!handle->m_compressed_images.empty()) {
+      status.error_code = UHDR_CODEC_UNSUPPORTED_FEATURE;
+      status.has_detail = 1;
+      snprintf(status.detail, sizeof status.detail,
+               "JPEG XL encoding requires raw HDR and SDR intents without compressed inputs");
+      return status;
+    }
+    if (handle->m_raw_images.find(UHDR_HDR_IMG) == handle->m_raw_images.end() ||
+        handle->m_raw_images.find(UHDR_SDR_IMG) == handle->m_raw_images.end()) {
+      status.error_code = UHDR_CODEC_INVALID_OPERATION;
+      status.has_detail = 1;
+      snprintf(status.detail, sizeof status.detail,
+               "JPEG XL encoding requires both raw HDR and raw SDR intents");
+      return status;
+    }
+    const auto& hdr_image = handle->m_raw_images.find(UHDR_HDR_IMG)->second;
+    const auto& sdr_image = handle->m_raw_images.find(UHDR_SDR_IMG)->second;
+    if (hdr_image->w != sdr_image->w || hdr_image->h != sdr_image->h) {
+      status.error_code = UHDR_CODEC_INVALID_PARAM;
+      status.has_detail = 1;
+      snprintf(status.detail, sizeof status.detail,
+               "JPEG XL encoding requires HDR and SDR intents with matching dimensions");
+      return status;
+    }
+    if (!isJxlPixelCountSupported(hdr_image->w, hdr_image->h)) {
+      status.error_code = UHDR_CODEC_UNSUPPORTED_FEATURE;
+      status.has_detail = 1;
+      snprintf(status.detail, sizeof status.detail,
+               "JPEG XL image exceeds the pixel allocation limit");
+      return status;
+    }
+    for (const auto* effect : handle->m_effects) {
+      const auto* resize = dynamic_cast<const ultrahdr::uhdr_resize_effect_t*>(effect);
+      if (resize != nullptr && !isJxlPixelCountSupported(static_cast<uint32_t>(resize->m_width),
+                                                         static_cast<uint32_t>(resize->m_height))) {
+        status.error_code = UHDR_CODEC_UNSUPPORTED_FEATURE;
+        status.has_detail = 1;
+        snprintf(status.detail, sizeof status.detail,
+                 "JPEG XL resized image exceeds the pixel allocation limit");
+        return status;
+      }
+    }
+    if (sdr_image->fmt != UHDR_IMG_FMT_32bppRGBA8888) {
+      status.error_code = UHDR_CODEC_UNSUPPORTED_FEATURE;
+      status.has_detail = 1;
+      snprintf(status.detail, sizeof status.detail,
+               "JPEG XL encoding requires an RGBA8888 raw SDR intent");
+      return status;
+    }
+#ifdef UHDR_ENABLE_GLES
+    if (handle->m_enable_gles) {
+      status.error_code = UHDR_CODEC_UNSUPPORTED_FEATURE;
+      status.has_detail = 1;
+      snprintf(status.detail, sizeof status.detail,
+               "JPEG XL encoding does not support GPU acceleration");
+      return status;
+    }
+#endif
+    uhdr_mem_block_t jxl_exif{};
+    if (!handle->m_exif.empty()) {
+      jxl_exif.data = handle->m_exif.data();
+      jxl_exif.capacity = jxl_exif.data_sz = handle->m_exif.size();
+    }
+    status = encode_jxl_from_raw_pair(handle, handle->m_exif.empty() ? nullptr : &jxl_exif);
+    return status;
+  }
+#endif
 
   if (handle->m_compressed_images.find(UHDR_BASE_IMG) != handle->m_compressed_images.end() &&
       handle->m_compressed_images.find(UHDR_GAIN_MAP_IMG) != handle->m_compressed_images.end()) {

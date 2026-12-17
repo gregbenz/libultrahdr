@@ -10,14 +10,11 @@ gain map image and/or metadata, will display the base image. Readers that
 support the format combine the base image with the gain map and render a
 high dynamic range image on compatible displays.
 
-An optional `UHDR_ENABLE_JXL` build also probes and decodes JPEG XL gain-map images. The decoder
-supports static SDR-base bundles with unsigned 8- to 16-bit primary and gain-map samples, known D65
-sRGB, Display P3, or BT.2020 primaries, and sRGB, BT.709, or linear base transfer. It preserves
-straight alpha from the primary. Custom ICC encodings, HDR-base maps, animation, and GPU decoding
-are not supported. For a working example, see the
-[JPEG XL build and decoding instructions](docs/building.md#experimental-jpeg-xl-gain-maps).
+Enable `UHDR_ENABLE_JXL` to probe, decode and encode still JPEG XL images with an SDR base and an embedded gain map. The option is off by default. The encoder takes raw HDR and SDR renditions and generates a new gain map. It writes an 8-bit SDR base and an 8-bit map.
 
-For example, the existing decoder CLI can write linear half-float output:
+The decoder accepts unsigned 8- to 16-bit primary and gain-map samples with supported D65 sRGB, Display P3 or BT.2020 primaries and sRGB, BT.709 or linear base transfer. It preserves straight alpha. Custom ICC profiles, HDR-base images, animation and GPU decoding are unsupported. See the [build instructions and round-trip example](docs/building.md#experimental-jpeg-xl-gain-maps).
+
+The decoder CLI can write linear half-float output:
 
 ```sh
 ultrahdr_app -m 1 -j input.jxl -o 0 -O 4 -z output.raw

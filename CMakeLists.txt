@@ -69,12 +69,14 @@ option_if_not_defined(UHDR_ENABLE_GLES "Build with GPU acceleration " FALSE)
 option_if_not_defined(UHDR_ENABLE_WERROR "Build with -Werror" FALSE)
 option_if_not_defined(UHDR_ENABLE_SMPTE2094_50 "Build with SMPTE 2094-50 support" FALSE)
 option_if_not_defined(UHDR_ENABLE_HEIF "Build with HEIF/AVIF support via libheif" TRUE)
-option_if_not_defined(UHDR_ENABLE_JXL "Build JPEG XL gain-map decoding support" FALSE)
+option_if_not_defined(UHDR_ENABLE_JXL "Build JPEG XL gain-map encoding and decoding support" FALSE)
 
 set(UHDR_PKGCONFIG_PRIVATE_REQUIRES "libjpeg")
 if(UHDR_ENABLE_JXL AND MSVC)
   # libjxl's C-linkage thread startup can throw; cleanup must unwind through this helper.
   set_property(SOURCE lib/src/jxldecoderhelper.cpp APPEND PROPERTY COMPILE_OPTIONS /EHc-)
+  # Let exceptions unwind through the JXL encoder helper to its RAII cleanup.
+  set_property(SOURCE lib/src/jxlencoderhelper.cpp APPEND PROPERTY COMPILE_OPTIONS /EHc-)
 endif()
 
 # These options effect only encoding process.
@@ -184,10 +186,13 @@ if(UHDR_ENABLE_JXL)
     #include <cstdint>
     #include <jxl/color_encoding.h>
     #include <jxl/decode.h>
+    #include <jxl/encode.h>
     #include <jxl/gain_map.h>
     #include <jxl/resizable_parallel_runner.h>
+    #include <jxl/thread_parallel_runner.h>
     int main() {
       JxlDecoder* decoder = JxlDecoderCreate(nullptr);
+      JxlEncoder* encoder = JxlEncoderCreate(nullptr);
       JxlBoxType box_type{};
       JxlColorEncoding color_encoding{};
       JxlGainMapBundle gain_map_bundle{};
@@ -206,37 +211,33 @@ if(UHDR_ENABLE_JXL)
       (void)JxlDecoderSetBoxBuffer(decoder, nullptr, 0);
       (void)JxlDecoderReleaseBoxBuffer(decoder);
       (void)JxlGainMapReadBundle(&gain_map_bundle, nullptr, 0, &bundle_size);
+      (void)JxlGainMapGetBundleSize(&gain_map_bundle, &bundle_size);
+      (void)JxlGainMapWriteBundle(&gain_map_bundle, nullptr, 0, &bundle_size);
+      void* runner = JxlResizableParallelRunnerCreate(nullptr);
+      JxlResizableParallelRunnerSetThreads(runner, 1);
+      (void)JxlEncoderSetParallelRunner(encoder, JxlResizableParallelRunner, runner);
+      JxlEncoderFrameSettings* frame_settings = JxlEncoderFrameSettingsCreate(encoder, nullptr);
+      (void)JxlEncoderSetFrameLossless(frame_settings, JXL_TRUE);
+      (void)JxlEncoderSetFrameDistance(frame_settings, JxlEncoderDistanceFromQuality(90.0f));
+      (void)JxlEncoderSetExtraChannelDistance(frame_settings, 0, 0.0f);
+      (void)JxlEncoderFrameSettingsSetOption(frame_settings, JXL_ENC_FRAME_SETTING_KEEP_INVISIBLE,
+                                             1);
+      (void)JxlEncoderFrameSettingsSetOption(frame_settings, JXL_ENC_FRAME_SETTING_MODULAR, 1);
+      (void)JxlEncoderFrameSettingsSetOption(
+          frame_settings, JXL_ENC_FRAME_SETTING_MODULAR_COLOR_SPACE, 0);
+      (void)JxlThreadParallelRunnerDefaultNumWorkerThreads();
       JxlDecoderDestroy(decoder);
+      JxlEncoderDestroy(encoder);
+      JxlResizableParallelRunnerDestroy(runner);
       JxlResizableParallelRunnerDestroy(decode_runner);
       return 0;
     }
   ]=] UHDR_JXL_REQUIRED_APIS)
-  if(UHDR_BUILD_TESTS)
-    unset(UHDR_JXL_TEST_APIS CACHE)
-    check_cxx_source_compiles([=[
-      #include <cstddef>
-      #include <cstdint>
-      #include <jxl/encode.h>
-      #include <jxl/gain_map.h>
-      int main() {
-        JxlEncoder* encoder = JxlEncoderCreate(nullptr);
-        JxlGainMapBundle bundle{};
-        size_t size = 0;
-        (void)JxlGainMapGetBundleSize(&bundle, &size);
-        (void)JxlGainMapWriteBundle(&bundle, nullptr, 0, &size);
-        JxlEncoderDestroy(encoder);
-        return 0;
-      }
-    ]=] UHDR_JXL_TEST_APIS)
-    if(NOT UHDR_JXL_TEST_APIS)
-      message(FATAL_ERROR "JPEG XL tests require the libjxl encoder and gain-map bundle size/write APIs")
-    endif()
-  endif()
   set(CMAKE_REQUIRED_INCLUDES "${_UHDR_JXL_SAVED_REQUIRED_INCLUDES}")
   set(CMAKE_REQUIRED_LIBRARIES "${_UHDR_JXL_SAVED_REQUIRED_LIBRARIES}")
   if(NOT UHDR_JXL_REQUIRED_APIS)
     message(FATAL_ERROR
-      "UHDR_ENABLE_JXL requires libjxl with structured output profiles, box buffering/events, JxlGainMapReadBundle, and the resizable parallel runner")
+      "UHDR_ENABLE_JXL requires libjxl and libjxl_threads with encoder/decoder container and box APIs, gain-map bundle read/write APIs, and the resizable parallel runner")
   endif()
 endif()
 
