@@ -608,6 +608,15 @@ TEST(JxlEncoderApiTest, EncodesP010AndHalfFloatHdrWithMonochromeMaps) {
 
 TEST(JxlEncoderApiTest, AppliesSharedResizeEffectToBothRawIntents) {
   Inputs inputs;
+  const uint8_t corner[] = {190, 210, 230, 224};
+  for (unsigned y = 12; y < kHeight; ++y) {
+    for (unsigned x = 12; x < kWidth; ++x) {
+      const size_t pixel = (static_cast<size_t>(y) * kSdrStride + x) * 4;
+      for (size_t channel = 0; channel < 4; ++channel) {
+        inputs.sdr_pixels[pixel + channel] = corner[channel];
+      }
+    }
+  }
   inputs.useHdr(UHDR_IMG_FMT_32bppRGBA1010102);
   EncodeOptions options;
   options.resize_effect = true;
@@ -620,6 +629,12 @@ TEST(JxlEncoderApiTest, AppliesSharedResizeEffectToBothRawIntents) {
   ASSERT_TRUE(decodeJxlImage(encoded.data(), encoded.size(), true, &decoded_base));
   EXPECT_EQ(decoded_base.basic.xsize, 12u);
   EXPECT_EQ(decoded_base.basic.ysize, 10u);
+  ASSERT_EQ(decoded_base.pixels.size(), 12u * 10u * 4u);
+  // The last output pixel must reach the source's far corner region.
+  const size_t last_pixel = (12 * 10 - 1) * 4;
+  for (size_t channel = 0; channel < 4; ++channel) {
+    EXPECT_EQ(decoded_base.pixels[last_pixel + channel], corner[channel]) << "channel=" << channel;
+  }
 
   GainMapBundle bundle;
   ASSERT_TRUE(readGainMapBundle(encoded.data(), encoded.size(), &bundle));

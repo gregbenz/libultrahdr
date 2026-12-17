@@ -1770,6 +1770,7 @@ uhdr_error_info_t uhdr_encode(uhdr_codec_private_t* enc) {
       jxl_exif.data = handle->m_exif.data();
       jxl_exif.capacity = jxl_exif.data_sz = handle->m_exif.size();
     }
+    set_jxl_resize_callbacks(handle);
     status = encode_jxl_from_raw_pair(handle, handle->m_exif.empty() ? nullptr : &jxl_exif);
     return status;
   }
