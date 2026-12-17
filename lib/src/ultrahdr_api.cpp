@@ -629,12 +629,6 @@ bool isJxlInput(const void* data, size_t size) {
 }
 
 #ifdef UHDR_ENABLE_JXL
-constexpr uint64_t kMaxJxlPixels = uint64_t{64} * 1024 * 1024;
-
-bool isJxlPixelCountSupported(uint32_t width, uint32_t height) {
-  return width != 0 && height != 0 && static_cast<uint64_t>(width) <= kMaxJxlPixels / height;
-}
-
 bool inspect_jxl_gainmap(const void* data, size_t size) {
   uhdr_compressed_image_t image{};
   image.data = const_cast<void*>(data);
@@ -1714,16 +1708,17 @@ uhdr_error_info_t uhdr_encode(uhdr_codec_private_t* enc) {
                "JPEG XL encoding requires raw HDR and SDR intents without compressed inputs");
       return status;
     }
-    if (handle->m_raw_images.find(UHDR_HDR_IMG) == handle->m_raw_images.end() ||
-        handle->m_raw_images.find(UHDR_SDR_IMG) == handle->m_raw_images.end()) {
+    const auto hdr_it = handle->m_raw_images.find(UHDR_HDR_IMG);
+    const auto sdr_it = handle->m_raw_images.find(UHDR_SDR_IMG);
+    if (hdr_it == handle->m_raw_images.end() || sdr_it == handle->m_raw_images.end()) {
       status.error_code = UHDR_CODEC_INVALID_OPERATION;
       status.has_detail = 1;
       snprintf(status.detail, sizeof status.detail,
                "JPEG XL encoding requires both raw HDR and raw SDR intents");
       return status;
     }
-    const auto& hdr_image = handle->m_raw_images.find(UHDR_HDR_IMG)->second;
-    const auto& sdr_image = handle->m_raw_images.find(UHDR_SDR_IMG)->second;
+    const auto& hdr_image = hdr_it->second;
+    const auto& sdr_image = sdr_it->second;
     if (hdr_image->w != sdr_image->w || hdr_image->h != sdr_image->h) {
       status.error_code = UHDR_CODEC_INVALID_PARAM;
       status.has_detail = 1;
@@ -1731,7 +1726,7 @@ uhdr_error_info_t uhdr_encode(uhdr_codec_private_t* enc) {
                "JPEG XL encoding requires HDR and SDR intents with matching dimensions");
       return status;
     }
-    if (!isJxlPixelCountSupported(hdr_image->w, hdr_image->h)) {
+    if (!ultrahdr::isJxlPixelCountSupported(hdr_image->w, hdr_image->h)) {
       status.error_code = UHDR_CODEC_UNSUPPORTED_FEATURE;
       status.has_detail = 1;
       snprintf(status.detail, sizeof status.detail,
@@ -1740,8 +1735,9 @@ uhdr_error_info_t uhdr_encode(uhdr_codec_private_t* enc) {
     }
     for (const auto* effect : handle->m_effects) {
       const auto* resize = dynamic_cast<const ultrahdr::uhdr_resize_effect_t*>(effect);
-      if (resize != nullptr && !isJxlPixelCountSupported(static_cast<uint32_t>(resize->m_width),
-                                                         static_cast<uint32_t>(resize->m_height))) {
+      if (resize != nullptr && !ultrahdr::isJxlPixelCountSupported(
+                                   static_cast<uint32_t>(resize->m_width),
+                                   static_cast<uint32_t>(resize->m_height))) {
         status.error_code = UHDR_CODEC_UNSUPPORTED_FEATURE;
         status.has_detail = 1;
         snprintf(status.detail, sizeof status.detail,

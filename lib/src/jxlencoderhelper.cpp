@@ -34,8 +34,6 @@ constexpr size_t kInitialJxlOutputSize = 64 * 1024;
 constexpr size_t kMaxJxlFileSize = static_cast<size_t>(512) * 1024 * 1024;
 constexpr size_t kMaxJxlBundleSize = static_cast<size_t>(256) * 1024 * 1024;
 constexpr size_t kMaxExifSize = static_cast<size_t>(16) * 1024 * 1024;
-// Match the decoder's 512 MiB UINT16 RGBA output bound: 8 bytes per base pixel.
-constexpr size_t kMaxJxlPixels = static_cast<size_t>(64) * 1024 * 1024;
 constexpr uint8_t kEmptyIccProfile = 0;
 
 uhdr_error_info_t makeJxlStatus(uhdr_codec_err_t error_code, const char* detail) {
@@ -485,8 +483,7 @@ uhdr_error_info_t encodeJxlContainer(const uhdr_raw_image_t* base_image,
       gain_map->h > base_image->h) {
     return makeJxlStatus(UHDR_CODEC_INVALID_PARAM, "JXL image dimensions are invalid");
   }
-  if (static_cast<size_t>(base_image->w) > kMaxJxlPixels / base_image->h ||
-      static_cast<size_t>(gain_map->w) > kMaxJxlPixels / gain_map->h) {
+  if (!isJxlPixelCountSupported(base_image->w, base_image->h)) {
     return makeJxlStatus(UHDR_CODEC_UNSUPPORTED_FEATURE,
                          "JXL image exceeds the pixel allocation limit");
   }
