@@ -1205,6 +1205,116 @@ TEST_F(UltraHdrApiTest, JpegEncodeApi2AndDecode) {
   uhdr_release_encoder(enc);
 }
 
+TEST_F(UltraHdrApiTest, JpegXmpPreservesNumericDcNamespaceReferences) {
+  for (const char* uri :
+       {"http://purl.org/dc/elements/1.1/", "http:&#x2f;&#x2f;purl.org/dc/elements/1.1/",
+        "http:&#47;&#47;purl.org/dc/elements/1.1/"}) {
+    SCOPED_TRACE(uri);
+    const std::string packet =
+        "<x:xmpmeta xmlns:x=\"adobe:ns:meta/\"><rdf:RDF "
+        "xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\">"
+        "<rdf:Description rdf:about=\"\" xmlns:dc=\"" +
+        std::string(uri) +
+        "\"><dc:rights><rdf:Alt><rdf:li xml:lang=\"x-default\">Rights retained"
+        "</rdf:li></rdf:Alt></dc:rights></rdf:Description></rdf:RDF></x:xmpmeta>";
+    uhdr_mem_block_t block{const_cast<char*>(packet.data()), packet.size(), packet.size()};
+    uhdr_gainmap_metadata_t metadata = makeTestGainmapMetadata();
+    JpegXmpRoundTrip round_trip;
+    ASSERT_TRUE(
+        encodeAndProbeJpegXmp(&mSdrCompressed, &mSdrCompressed, &metadata, &block, round_trip));
+    uhdr_mem_block_t* decoded = uhdr_dec_get_xmp(round_trip.decoder.get());
+    ASSERT_NE(decoded, nullptr);
+    const std::string output = getXmpPacket(decoded);
+    EXPECT_NE(output.find("<dc:rights>"), std::string::npos);
+    EXPECT_NE(output.find("Rights retained"), std::string::npos);
+    EXPECT_NE(output.find(std::string("xmlns:dc=\"") + uri + "\""), std::string::npos);
+  }
+}
+
+TEST_F(UltraHdrApiTest, JpegXmpRejectsInvalidNamespaceReferences) {
+  for (const char* invalid :
+       {"&#;", "&#x;", "&#xGG;", "&#47", "&#0;", "&#x1F;", "&#xFFFE;", "&#X2F;", "&#-1;",
+        "&#xD800;", "&#x110000;", "&#99999999999999999999;", "&unknown;"}) {
+    SCOPED_TRACE(invalid);
+    const std::string packet =
+        "<rdf:RDF xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\">"
+        "<rdf:Description xmlns:p=\"urn:" +
+        std::string(invalid) + "\"><p:value>retained</p:value></rdf:Description></rdf:RDF>";
+    std::string stripped;
+    EXPECT_FALSE(stripGainMapFromXmp(packet, &stripped));
+    uhdr_mem_block_t block{const_cast<char*>(packet.data()), packet.size(), packet.size()};
+    uhdr_gainmap_metadata_t metadata = makeTestGainmapMetadata();
+    EncoderPtr encoder = makeEncoder();
+    ASSERT_NE(encoder, nullptr);
+    ASSERT_EQ(configureJpegGainmapEncoder(encoder.get(), &mSdrCompressed, &mSdrCompressed,
+                                          &metadata, &block)
+                  .error_code,
+              UHDR_CODEC_OK);
+    EXPECT_EQ(uhdr_encode(encoder.get()).error_code, UHDR_CODEC_INVALID_PARAM);
+  }
+}
+
+TEST(XmpNamespaceTest, StripRecognizesNumericGainMapNamespace) {
+  for (const char* separator : {"/", "&#x2f;", "&#47;"}) {
+    SCOPED_TRACE(separator);
+    const std::string packet =
+        "<x:xmpmeta xmlns:x=\"adobe:ns:meta/\"><rdf:RDF "
+        "xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\">"
+        "<rdf:Description rdf:about=\"\" xmlns:h=\"http:" +
+        std::string(separator) + separator +
+        "ns.adobe.com/hdr-gain-map/1.0/\" xmlns:dc=\"http://purl.org/dc/elements/1.1/\">"
+        "<h:Version>old</h:Version><dc:rights>retained</dc:rights>"
+        "</rdf:Description></rdf:RDF></x:xmpmeta>";
+    std::string stripped;
+    ASSERT_TRUE(stripGainMapFromXmp(packet, &stripped));
+    EXPECT_EQ(stripped.find("<h:Version>"), std::string::npos);
+    EXPECT_NE(stripped.find("<dc:rights>retained</dc:rights>"), std::string::npos);
+  }
+}
+
+TEST(XmpNamespaceTest, MergeComparesNumericReferencesAsUtf8) {
+  struct Case {
+    const char* utf8;
+    const char* reference;
+  };
+  const Case cases[] = {{"\xC3\xA9", "&#233;"},
+                        {"\xE2\x82\xAC", "&#x20AC;"},
+                        {"\xF0\x9F\x99\x82", "&#128578;"},
+                        {"\xF4\x8F\xBF\xBF", "&#x10FFFF;"}};
+  for (const Case& test : cases) {
+    SCOPED_TRACE(test.reference);
+    const std::string start =
+        "<rdf:RDF xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\" xmlns:q=\"urn:test:";
+    const std::string standard =
+        start + test.utf8 +
+        "\"><rdf:Description "
+        "rdf:about=\"\"><q:value>standard</q:value></rdf:Description></rdf:RDF>";
+    const std::string extended =
+        start + test.reference +
+        "\"><rdf:Description "
+        "rdf:about=\"\"><q:value>extended</q:value></rdf:Description></rdf:RDF>";
+    std::string merged;
+    ASSERT_TRUE(mergeStandardAndExtendedXmp(standard, extended, &merged));
+    EXPECT_NE(merged.find(test.reference), std::string::npos);
+    EXPECT_NE(merged.find("<q:value>standard</q:value>"), std::string::npos);
+    const size_t declaration = merged.find("xmlns:q=");
+    ASSERT_NE(declaration, std::string::npos);
+    EXPECT_EQ(merged.find("xmlns:q=", declaration + 1), std::string::npos);
+  }
+}
+
+TEST(XmpNamespaceTest, MergePreservesInheritedNamespaceSpelling) {
+  const std::string rdf = "<rdf:RDF xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\"";
+  const std::string binding = "xmlns:dc=\"http:&#47;&#x2f;purl.org/dc/elements/1.1/\"";
+  const std::string standard =
+      rdf + " " + binding + "><rdf:Description dc:title=\"Title\"/></rdf:RDF>";
+  const std::string extended = rdf + "><rdf:Description rdf:about=\"\"/></rdf:RDF>";
+  std::string merged;
+  ASSERT_TRUE(mergeStandardAndExtendedXmp(standard, extended, &merged));
+  EXPECT_NE(merged.find(binding), std::string::npos);
+  EXPECT_NE(merged.find("dc:title=\"Title\""), std::string::npos);
+}
+
 #if defined(UHDR_WRITE_XMP)
 TEST_F(UltraHdrApiTest, JpegApi4ExplicitXmpPreservesRdfNamespacePrefixes) {
   struct PrefixControl {

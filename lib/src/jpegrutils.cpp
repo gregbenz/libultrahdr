@@ -9,6 +9,7 @@
  */
 
 #include <algorithm>
+#include <charconv>
 #include <cmath>
 #include <limits>
 #include <utility>
@@ -1069,7 +1070,49 @@ struct XmpAttributeSpan {
 struct XmpNamespaceDeclaration {
   string prefix;
   string uri;
+  string escaped_uri;  // Original spelling when an inherited declaration needs to be copied.
 };
+
+bool DecodeNamespaceUri(std::string_view source, string* uri) {
+  uri->clear();
+  size_t pos = 0;
+  while (pos < source.size()) {
+    if (source[pos] != '&') {
+      uri->push_back(source[pos++]);
+      continue;
+    }
+    if (source.substr(pos, 2) != "&#") return false;
+    pos += 2;
+    const bool hex = pos < source.size() && source[pos] == 'x';
+    if (hex) ++pos;
+    const char* end = source.data() + source.size();
+    uint32_t code;
+    const auto result = std::from_chars(source.data() + pos, end, code, hex ? 16 : 10);
+    if (result.ec != std::errc{} || result.ptr == end || *result.ptr != ';') return false;
+    pos = result.ptr - source.data() + 1;
+
+    // Only XML 1.0 characters are valid, even when written as numeric references.
+    if (!(code == 9 || code == 10 || code == 13 || (code >= 0x20 && code <= 0xd7ff) ||
+          (code >= 0xe000 && code <= 0xfffd) || (code >= 0x10000 && code <= 0x10ffff))) {
+      return false;
+    }
+    if (code < 0x80) {
+      uri->push_back(static_cast<char>(code));
+      continue;
+    }
+    if (code < 0x800) {
+      uri->push_back(static_cast<char>(0xc0 | (code >> 6)));
+    } else if (code < 0x10000) {
+      uri->push_back(static_cast<char>(0xe0 | (code >> 12)));
+    } else {
+      uri->push_back(static_cast<char>(0xf0 | (code >> 18)));
+      uri->push_back(static_cast<char>(0x80 | ((code >> 12) & 0x3f)));
+    }
+    if (code >= 0x800) uri->push_back(static_cast<char>(0x80 | ((code >> 6) & 0x3f)));
+    uri->push_back(static_cast<char>(0x80 | (code & 0x3f)));
+  }
+  return true;
+}
 
 struct XmpElementSpan {
   string qualified_name;
@@ -1278,17 +1321,22 @@ class XmpMergeXmlHandler : public XmlHandler {
       } else {
         continue;
       }
-      if (attribute.value.find('&') != string::npos) {
-        pending_element_ = false;
-        return false;
-      }
       for (const XmpNamespaceDeclaration& declaration : namespace_declarations) {
         if (declaration.prefix == prefix) {
           pending_element_ = false;
           return false;
         }
       }
-      namespace_declarations.push_back({prefix, attribute.value});
+      if (attribute.value.find('&') == string::npos) {
+        namespace_declarations.push_back({prefix, attribute.value, {}});
+      } else {
+        string uri;
+        if (!DecodeNamespaceUri(attribute.value, &uri)) {
+          pending_element_ = false;
+          return false;
+        }
+        namespace_declarations.push_back({prefix, std::move(uri), attribute.value});
+      }
     }
 
     XmpElementSpan element;
@@ -1955,8 +2003,9 @@ bool mergeStandardAndExtendedXmp(const std::string& standard_xmp, const std::str
       if (find_ns(desc.namespace_declarations, decl.prefix)) continue;
       const string* ext_uri = find_ns(ext_ancestor_ns, decl.prefix);
       if (!ext_uri || *ext_uri != decl.uri) {
+        const string& value = decl.escaped_uri.empty() ? decl.uri : decl.escaped_uri;
         extra_attrs +=
-            format_xml_attr(decl.prefix.empty() ? "xmlns" : "xmlns:" + decl.prefix, decl.uri);
+            format_xml_attr(decl.prefix.empty() ? "xmlns" : "xmlns:" + decl.prefix, value);
       }
     }
     if (!find_ns(desc.namespace_declarations, "") && !find_ns(std_ancestor_ns, "")) {
